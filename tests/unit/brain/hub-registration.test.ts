@@ -86,6 +86,9 @@ describe("brain hub device registration", () => {
   beforeAll(async () => {
     serverModule = await import("../../../src/brain/server.ts");
     hubModule = await import("../../../src/brain/hub.ts");
+    // Bun shares module state across test files: start from no reminders, so the window below is empty.
+    const reminders = await import("../../../src/brain/reminders.ts");
+    await reminders.initReminders(reminders.memoryReminderStore());
     port = await waitForListening();
   });
 

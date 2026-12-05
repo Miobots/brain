@@ -29,6 +29,20 @@ describe("expanding a rule into moments (B4.1)", () => {
     expect(expand({ ...reminder({ kind: "daily", time: "21:00" }), deleted: true }, NOW, NOW + WINDOW_MS)).toEqual([]);
   });
 
+  it("a window opened late the night before a 23-hour day keeps that day", () => {
+    // New York springs forward on 2026-03-08; London on 2026-03-29. Both windows open at 23:30 local.
+    const ny = Date.UTC(2026, 2, 8, 4, 30); // Sat 2026-03-07 23:30 EST
+    const nyDue = expand(reminder({ kind: "daily", time: "23:45" }, "America/New_York"), ny, ny + WINDOW_MS);
+    expect(nyDue.map((o) => new Date(o.due_time_ms).toISOString())).toEqual([
+      "2026-03-08T04:45:00.000Z", "2026-03-09T03:45:00.000Z", "2026-03-10T03:45:00.000Z", "2026-03-11T03:45:00.000Z",
+    ]);
+    const london = Date.UTC(2026, 2, 28, 23, 30); // Sat 2026-03-28 23:30 GMT
+    const londonDue = expand(reminder({ kind: "daily", time: "09:00" }, "Europe/London"), london, london + WINDOW_MS);
+    expect(londonDue.map((o) => new Date(o.due_time_ms).toISOString())).toEqual([
+      "2026-03-29T08:00:00.000Z", "2026-03-30T08:00:00.000Z", "2026-03-31T08:00:00.000Z",
+    ]);
+  });
+
   it("wall-clock times survive a daylight-saving change", () => {
     // New York leaves DST on 2026-11-01: 08:00 is 12:00 UTC before and 13:00 UTC after.
     expect(new Date(zonedToUtc(2026, 10, 31, 8, 0, "America/New_York")).toISOString()).toBe("2026-10-31T12:00:00.000Z");
@@ -43,6 +57,12 @@ describe("turning tool arguments into a rule", () => {
   });
   it("in_minutes counts from now", () => {
     expect(ruleFromArgs({ in_minutes: 2 }, NOW)).toEqual({ kind: "once", at_ms: NOW + 120_000 });
+  });
+  it("an impossible date is refused, not rolled into the next month", () => {
+    expect(() => ruleFromArgs({ time: "09:00", date: "2026-02-30" }, NOW)).toThrow(/No such date/);
+    expect(() => ruleFromArgs({ time: "09:00", date: "2026-13-01" }, NOW)).toThrow(/No such date/);
+    expect(ruleFromArgs({ time: "09:00", date: "2026-12-31" }, NOW, "Asia/Karachi"))
+      .toEqual({ kind: "once", at_ms: Date.UTC(2026, 11, 31, 4, 0) });
   });
   it("weekly needs days", () => {
     expect(() => ruleFromArgs({ time: "09:00", repeat: "weekly" }, NOW)).toThrow();
@@ -75,8 +95,23 @@ describe("the robot owns the past (B4.3, R7)", () => {
     expect((await reminderFirings()).map((f) => f.occurrence_id)).toEqual([first!.occurrence_id]);
   });
 
+  it("a firing of a reminder this Brain does not know is not confirmed or stored", async () => {
+    expect(await recordFired("heart-01", { occurrence_id: "rem-unknown@1000" }, Date.now())).toBe(false);
+    expect(await reminderFirings()).toEqual([]);
+  });
+
   it("a malformed report is confirmed and ignored", async () => {
     expect(await recordFired("heart-01", { nope: true }, Date.now())).toBe(true);
     expect(await reminderFirings()).toEqual([]);
+  });
+});
+
+describe("starting without the database (R1)", () => {
+  it("an unreachable database falls back to memory instead of stopping the Brain", async () => {
+    const down = { ...memoryReminderStore(), ready: Promise.reject(new Error("connect ECONNREFUSED")) };
+    await initReminders(down);
+    const r = await createReminder("still works", { kind: "once", at_ms: Date.now() + 60_000 });
+    expect((await windowFor()).occurrences.map((o) => o.reminder_id)).toEqual([r.id]);
+    await initReminders(memoryReminderStore());
   });
 });

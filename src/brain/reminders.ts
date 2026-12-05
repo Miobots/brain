@@ -105,10 +105,13 @@ export function expand(reminder: Reminder, fromMs: number, toMs: number): Schedu
     due.push(rule.at_ms);
   } else {
     const [hh, mm] = parseTime(rule.time);
-    // Walk calendar days in the household's zone, from the day before `from` to the day after `to`.
-    for (let t = fromMs - 86_400_000; t <= toMs + 86_400_000; t += 86_400_000) {
-      const { y, m, d } = zonedDate(t, tz);
-      const weekday = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+    // Walk calendar dates in the household's zone, from the day before `from` to the day after `to`.
+    // Dates, not 24 h steps: a 23-hour spring-forward day would otherwise be stepped over.
+    const start = zonedDate(fromMs - 86_400_000, tz);
+    const days = Math.ceil((toMs - fromMs) / 86_400_000) + 3;
+    for (let i = 0; i < days; i++) {
+      const date = new Date(Date.UTC(start.y, start.m - 1, start.d + i));
+      const [y, m, d, weekday] = [date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate(), date.getUTCDay()];
       if (rule.kind === "weekdays" && (weekday === 0 || weekday === 6)) continue;
       if (rule.kind === "weekly" && !rule.days.includes(weekday)) continue;
       due.push(zonedToUtc(y, m, d, hh, mm, tz));
@@ -140,7 +143,9 @@ CREATE TABLE IF NOT EXISTS reminder_firings (
 );`;
 
 export function postgresReminderStore(connectionString: string): ReminderStore & { ready: Promise<void> } {
+  // ponytail: own pool for now; move to the shared createPool once brain PR #42 lands.
   const pool = new pg.Pool({ connectionString, max: 3 });
+  pool.on("error", (error) => console.warn(`[REMINDERS] database connection error: ${error.message}`));
   const ready = pool.query(SCHEMA).then(() => undefined);
   const timed = async <T>(label: string, run: () => Promise<T>): Promise<T> => {
     // Neon sleeps when idle; a slow first query after a quiet spell is that, not a bug (B3.1).
@@ -207,7 +212,15 @@ export async function initReminders(next: ReminderStore | undefined): Promise<vo
     console.warn("[REMINDERS] DATABASE_URL is not set: reminders are kept in memory and lost on restart.");
   }
   store = next ?? memoryReminderStore();
-  if ("ready" in store) await (store as { ready: Promise<void> }).ready;
+  if ("ready" in store) {
+    try {
+      await (store as { ready: Promise<void> }).ready;
+    } catch (error) {
+      // An unreachable database must not stop the Brain: reminders carry on in memory.
+      console.warn(`[REMINDERS] database unreachable (${error instanceof Error ? error.message : error}): reminders are kept in memory and lost on restart.`);
+      store = memoryReminderStore();
+    }
+  }
   if (!refresh) {
     refresh = setInterval(() => void pushWindowToHearts(), REFRESH_MS);
     refresh.unref?.();
@@ -247,8 +260,9 @@ export async function pushWindowToHearts(): Promise<void> {
 
 /**
  * `sched.fired` from a robot. Recorded once per occurrence, however many times it is reported;
- * the firing stands even if the reminder has since been cancelled. Resolves false only when it
- * could not be stored — then the caller must not confirm it, so the robot sends it again.
+ * the firing stands even if the reminder has since been cancelled. Resolves true when the caller
+ * may confirm it: stored (now or before), or malformed. False — not stored, or a reminder this
+ * Brain does not know — means no receipt, so the robot keeps it and sends it again.
  */
 export async function recordFired(deviceId: string, payload: unknown, firedMs: number): Promise<boolean> {
   if (!isSchedFiredPayload(payload)) {
@@ -257,9 +271,13 @@ export async function recordFired(deviceId: string, payload: unknown, firedMs: n
   }
   const reminderId = payload.occurrence_id.split("@")[0]!;
   try {
-    const fresh = await store.recordFiring({ occurrence_id: payload.occurrence_id, reminder_id: reminderId, fired_ms: firedMs });
     const reminder = (await store.all()).find((r) => r.id === reminderId);
-    console.log(`[REMINDERS] ${fresh ? "fired" : "already recorded"} ${payload.occurrence_id} "${reminder?.text ?? "?"}" at ${new Date(firedMs).toISOString()} on ${deviceId}`);
+    if (!reminder) {
+      console.log(`[REMINDERS] ignoring sched.fired ${payload.occurrence_id} from ${deviceId}: no reminder ${reminderId}`);
+      return false;
+    }
+    const fresh = await store.recordFiring({ occurrence_id: payload.occurrence_id, reminder_id: reminderId, fired_ms: firedMs });
+    console.log(`[REMINDERS] ${fresh ? "fired" : "already recorded"} ${payload.occurrence_id} "${reminder.text}" at ${new Date(firedMs).toISOString()} on ${deviceId}`);
     return true;
   } catch (error) {
     console.log(`[REMINDERS] could not record ${payload.occurrence_id}: ${error instanceof Error ? error.message : error}`);
@@ -321,6 +339,11 @@ export function ruleFromArgs(args: Record<string, unknown>, nowMs: number = Date
     const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(args.date.trim());
     if (!match) throw new Error(`date must be YYYY-MM-DD, got "${args.date}"`);
     [y, m, d] = [Number(match[1]), Number(match[2]), Number(match[3])];
+    // Date.UTC rolls 2026-02-30 over to March 2nd; a date that does not round-trip does not exist.
+    const check = new Date(Date.UTC(y, m - 1, d));
+    if (check.getUTCFullYear() !== y || check.getUTCMonth() !== m - 1 || check.getUTCDate() !== d) {
+      throw new Error(`No such date: "${args.date}"`);
+    }
   }
   let at = zonedToUtc(y, m, d, hh, mm, tz);
   if (typeof args.date !== "string" && at <= nowMs) {
