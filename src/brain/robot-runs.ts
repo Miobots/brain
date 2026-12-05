@@ -46,6 +46,7 @@ const WHY: Record<string, string> = {
     docking: "it is busy with its charger",
     docked: "it is on its charger, so undock it first",
     low_battery: "its battery is too low",
+    battery_critical: "its battery is almost empty and it has stopped until it is charged",
     navigation_goal_active: "it is already driving somewhere",
     patrol_active: "it is already patrolling",
     pose_waypoints_unsupported: "it can only patrol named places for now",

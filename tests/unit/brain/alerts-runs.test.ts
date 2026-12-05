@@ -20,7 +20,7 @@ import {
     raiseAlert,
     resetAlerts,
 } from "../../../src/brain/alerts.ts";
-import { activePatrols, appCommand, handleRobotEvent, startPatrolTool, stopPatrolTool } from "../../../src/brain/robot-runs.ts";
+import { activePatrols, appCommand, explainRefusal, handleRobotEvent, startPatrolTool, stopPatrolTool } from "../../../src/brain/robot-runs.ts";
 import { notifyAlert } from "../../../src/brain/push.ts";
 import { setPushToken } from "../../../src/brain/push.ts";
 import { handleAck } from "../../../src/brain/hub.ts";
@@ -154,6 +154,19 @@ describe("alert broker", () => {
     it("takes the robot's BATTERY_LOW fault off the wire as LOW_BATTERY, not as a fault of its own", () => {
         handleRobotEvent(heart, event("diag.fault", { subsystem: "power", code: "BATTERY_LOW", severity: "warning" }));
         expect(listAlerts()).toMatchObject([{ code: "LOW_BATTERY", severity: "warning", count: 1, dedupe_key: "LOW_BATTERY" }]);
+    });
+
+    it("escalates LOW_BATTERY to critical when the robot reports BATTERY_CRITICAL", async () => {
+        raiseAlert({ severity: "warning", code: "LOW_BATTERY", text: "low", at_ms: 1, dedupe_key: "LOW_BATTERY" }, noPush);
+        alertFromFault({ subsystem: "power", code: "BATTERY_CRITICAL", severity: "error" }, 2);
+        expect(listAlerts()).toMatchObject([{ code: "LOW_BATTERY", severity: "critical", count: 2 }]);
+        expect(listAlerts()[0]!.text).toContain("almost empty");
+    });
+
+    it("explains the robot's newer refusals", () => {
+        expect(explainRefusal("patrol", "battery_critical")).toContain("almost empty");
+        expect(explainRefusal("patrol", "docked")).toContain("undock it first");
+        expect(explainRefusal("patrol", "navigation_unavailable")).toContain("navigation isn't running");
     });
 });
 

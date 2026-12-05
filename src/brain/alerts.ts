@@ -39,6 +39,8 @@ import { loadState, saveState } from "./state.ts";
 export const DEDUPE_WINDOW_MS = 10 * 60_000;
 /** The `diag.fault` code a Heart reports when its battery crosses its own warning level. */
 export const BATTERY_LOW_FAULT = "BATTERY_LOW";
+/** …and below its shutdown level: it has stopped and holds every goal until it is charged. */
+export const BATTERY_CRITICAL_FAULT = "BATTERY_CRITICAL";
 const KEEP = 200;
 const RANK: Record<AlertSeverity, number> = { info: 0, warning: 1, critical: 2 };
 
@@ -119,6 +121,13 @@ export function deliverAlerts(appId: string): void {
 export function alertFromFault(payload: unknown, at_ms: number): void {
     if (!isFaultPayload(payload)) return;
     if (payload.code === BATTERY_LOW_FAULT) return void raiseAlert(lowBattery("Mio's battery is low.", at_ms));
+    if (payload.code === BATTERY_CRITICAL_FAULT) {
+        // The same alert, escalated: a push goes out, and it stays one thing to acknowledge.
+        return void raiseAlert({
+            ...lowBattery("Mio's battery is almost empty. It has stopped where it is; please put it on its charger.", at_ms),
+            severity: AlertSeverity.CRITICAL,
+        });
+    }
     const tipped = payload.code === AlertCodes.TIP_OVER;
     raiseAlert({
         severity: tipped ? AlertSeverity.CRITICAL : payload.severity === "error" ? AlertSeverity.WARNING : AlertSeverity.INFO,
