@@ -165,9 +165,17 @@ async function record(event: AuditEvent, tool: string, args: Record<string, unkn
   console.log(`[AUDIT] row ${row.id} ${event} tool=${tool}${by ? ` by=${by}` : ""}`);
 }
 
-/** Records one laptop tool call. Throws when it can't, and the caller must then refuse the call. */
-export function recordToolCall(tool: string, args: Record<string, unknown>, approvedBy?: string): Promise<void> {
-  return record("tool_call", tool, args, approvedBy);
+/**
+ * Records one laptop tool call (or, with `event`, a refused one). Throws when it can't, and the caller
+ * must then refuse the call.
+ */
+export function recordToolCall(
+  tool: string,
+  args: Record<string, unknown>,
+  approvedBy?: string,
+  event: "tool_call" | "approval_rejected" | "approval_unanswered" = "tool_call",
+): Promise<void> {
+  return record(event, tool, args, approvedBy);
 }
 
 /**

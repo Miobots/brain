@@ -3,7 +3,7 @@ import WebSocket from "ws";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAck, decode, DeviceRole, encode, Kind, newEnvelope, SequenceCounter, Topics } from "@miobots/protocol";
+import { APPROVAL_META_KEY, createAck, decode, DeviceRole, encode, Kind, newEnvelope, SequenceCounter, Topics } from "@miobots/protocol";
 
 process.env.PORT ??= "45906";
 process.env.DEV_TOKEN = "test-dev-token";
@@ -15,11 +15,11 @@ afterEach(() => {
 });
 
 describe("a laptop that offers a desktop approval surface (G2.3, BRAIN_DECISIONS 30)", () => {
-  it("is asked alongside the phone, and its answer counts; a laptop that did not offer is not asked", async () => {
+  it("is asked only for calls that run on it; another laptop is never asked and its answer is ignored", async () => {
     const server = await import("../../../src/brain/server.ts");
     const { config } = await import("../../../src/brain/config.ts");
     const { pairDevice } = await import("../../../src/brain/pairing.ts");
-    const { askApps } = await import("../../../src/brain/approvals.ts");
+    const { approvers, createApprovalPermissionProvider } = await import("../../../src/brain/approvals.ts");
     const address = server.wss.address();
     const url = `ws://127.0.0.1:${address && typeof address !== "string" ? address.port : config.port}/ws`;
 
@@ -40,20 +40,35 @@ describe("a laptop that offers a desktop approval surface (G2.3, BRAIN_DECISIONS
         }))));
         client.once("error", reject);
       });
+    const settle = () => new Promise((r) => setTimeout(r, 50));
 
-    const desk = await join_("desk-laptop", DeviceRole.GANGLION, pairDevice("desk-laptop", "desk"), ["desktop-approval"]);
+    const laptopA = await join_("laptop-a", DeviceRole.GANGLION, pairDevice("laptop-a", "a"), ["desktop-approval"]);
+    const laptopB = await join_("laptop-b", DeviceRole.GANGLION, pairDevice("laptop-b", "b"), ["desktop-approval"]);
     const plain = await join_("plain-laptop", DeviceRole.GANGLION, pairDevice("plain-laptop", "plain"));
-    const outcome = askApps("ap-desk", "open_app_or_url", { name: "calculator" }, undefined, 2_000);
+    expect(approvers("plain-laptop")).not.toContain("plain-laptop");
+    expect(approvers()).not.toContain("laptop-a");
+
+    const provider = createApprovalPermissionProvider({ record: async () => {} });
+    const tool = { name: "open_app_or_url", originalName: "open_app_or_url", qualifiedName: "mcp__laptop-b__open_app_or_url", serverId: "laptop-b", permission: "action" } as never;
+    let decided = false;
+    const decision = provider.authorize({ tool, arguments: { name: "calculator" } }).finally(() => { decided = true; });
 
     let request: ReturnType<typeof decode> | undefined;
     for (let i = 0; i < 100 && !request; i++) {
-      request = desk.inbox.find((m) => m.topic === Topics.SYS_APPROVAL && m.kind === Kind.CMD);
+      request = laptopB.inbox.find((m) => m.topic === Topics.SYS_APPROVAL && m.kind === Kind.CMD);
       await new Promise((r) => setTimeout(r, 10));
     }
-    expect(request?.payload).toMatchObject({ approval_id: "ap-desk", args: { name: "calculator" } });
+    expect(request?.payload).toMatchObject({ args: { name: "calculator" } });
+    expect(laptopA.inbox.some((m) => m.topic === Topics.SYS_APPROVAL)).toBe(false);
     expect(plain.inbox.some((m) => m.topic === Topics.SYS_APPROVAL)).toBe(false);
 
-    desk.client.send(encode(createAck(request!, { accepted: true }, desk.seq)));
-    expect(await outcome).toEqual({ approved: true, approvedBy: "desk-laptop" });
+    // Laptop A forges laptop B's answer: it is not the connection the request went to, so it counts for nothing.
+    laptopA.client.send(encode(createAck(request!, { accepted: true }, laptopA.seq)));
+    await settle();
+    expect(decided).toBe(false);
+
+    laptopB.client.send(encode(createAck(request!, { accepted: true }, laptopB.seq)));
+    const result = await decision;
+    expect(result).toMatchObject({ allowed: true, meta: { [APPROVAL_META_KEY]: { approved_by: "laptop-b" } } });
   });
 });

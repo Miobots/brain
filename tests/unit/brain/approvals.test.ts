@@ -51,14 +51,20 @@ describe("approval permission provider (B5.2, BRAIN_DECISIONS 27)", () => {
     expect(said[0]).toContain("open app or url Spotify");
   });
 
-  it("refuses a rejected action, and keeps an unanswered one in the inbox", async () => {
-    const rejected = createApprovalPermissionProvider({ ask: async () => ({ approved: false, reason: "no" }) });
+  it("refuses a rejected action, and keeps an unanswered one in the inbox; both are recorded through its own record", async () => {
+    const rows: unknown[][] = [];
+    const recording = async (...row: unknown[]) => { rows.push(row); };
+    const rejected = createApprovalPermissionProvider({ record: recording, ask: async () => ({ approved: false, reason: "no", by: "synapse-app" }) });
     expect(await rejected.authorize({ tool: tool("action"), arguments: {} })).toMatchObject({ allowed: false, code: "approval_rejected" });
 
     const before = inboxSize();
-    const unanswered = createApprovalPermissionProvider({ ask: async () => ({ approved: false, unanswered: true, reason: "Nobody answered." }) });
+    const unanswered = createApprovalPermissionProvider({ record: recording, ask: async () => ({ approved: false, unanswered: true, reason: "Nobody answered." }) });
     expect(await unanswered.authorize({ tool: tool("action"), arguments: { target: "later" } })).toMatchObject({ allowed: false, code: "approval_required" });
     expect(inboxSize()).toBe(before + 1);
+    expect(rows).toEqual([
+      ["open_app_or_url", {}, "synapse-app", "approval_rejected"],
+      ["open_app_or_url", { target: "later" }, undefined, "approval_unanswered"],
+    ]);
   });
 
   it("runs an inbox item once a phone approves it, using the ticket from that approval (G2.5)", async () => {

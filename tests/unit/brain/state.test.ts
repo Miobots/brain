@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type pg from "pg";
@@ -49,6 +49,24 @@ describe("Brain state (BRAIN_DECISIONS 30)", () => {
     // A restart reads the database, not the stale file.
     await initState(db.pool);
     expect(loadState("paired_ganglions")).toEqual([{ device_id: "new-laptop" }]);
+  });
+
+  it("falls back to files when the database is unreachable, and laptop tools still refuse (no real DB)", async () => {
+    const { default: pg } = await import("pg");
+    const { initAudit, postgresAuditStore, recordToolCall } = await import("../../../src/brain/audit.ts");
+    const dir = mkdtempSync(join(tmpdir(), "brain-state-"));
+    process.env.PUSH_TOKENS_FILE = join(dir, "push.json");
+    // Port 1 refuses the connection, like a Postgres that is down.
+    const pool = new pg.Pool({ connectionString: "postgres://nobody@127.0.0.1:1/none", connectionTimeoutMillis: 2_000 });
+    pool.on("error", () => undefined);
+    await initState(pool);
+    saveState("push_tokens", ["token"]);
+    expect(JSON.parse(readFileSync(process.env.PUSH_TOKENS_FILE, "utf8"))).toEqual(["token"]);
+
+    await initAudit(postgresAuditStore(pool));
+    await expect(recordToolCall("open_app_or_url", {})).rejects.toThrow();
+    await initAudit(undefined);
+    await pool.end();
   });
 
   it("keeps the approval inbox across a restart", async () => {

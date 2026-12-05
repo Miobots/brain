@@ -19,9 +19,10 @@ import { loadState, saveState } from "./state.ts";
 /**
  * Asking a human before a laptop action runs (B5.2, B5.3, G2.3, G2.5; BRAIN_DECISIONS 27).
  *
- * The only way to approve is an ACK to `sys.approval` from an app connection: the hub matches it by
- * corr_id *and* by the connection it was sent on, so a Heart, a laptop or an utterance cannot answer.
- * Voice may announce the request; it can never approve it.
+ * The only way to approve is an ACK to `sys.approval` from a connection it was sent to: the hub
+ * matches it by corr_id *and* by that connection, so a Heart or an utterance cannot answer. It goes
+ * to every app, and to the one laptop the call runs on if that laptop offered `desktop-approval`
+ * (BRAIN_DECISIONS 30); no other laptop is asked or can answer. Voice may announce; never approve.
  */
 
 export type ApprovalOutcome =
@@ -48,10 +49,10 @@ let announceLater: ((text: string) => Promise<void>) | undefined;
 const argsDigest = (args: unknown): string => createHash("sha256").update(canonicalJson(args)).digest("hex");
 const callKey = (toolName: string, args: unknown): string => `${toolName}\n${argsDigest(args)}`;
 
-/** Every connected app, plus laptops that offered a desktop approval surface. */
-function connectedApps(): string[] {
+/** Every connected app, plus `laptopId` (the laptop the call runs on) if it offered a desktop approval surface. */
+export function approvers(laptopId?: string): string[] {
   return [...deviceRoles]
-    .filter(([id, role]) => devices.has(id) && (role === DeviceRole.SYNAPSE || (role === DeviceRole.GANGLION && approvalDesktops.has(id))))
+    .filter(([id, role]) => devices.has(id) && (role === DeviceRole.SYNAPSE || (role === DeviceRole.GANGLION && id === laptopId && approvalDesktops.has(id))))
     .map(([id]) => id);
 }
 
@@ -60,7 +61,7 @@ export function askApps(
   approvalId: string,
   toolName: string,
   args: Record<string, unknown>,
-  apps: string[] = connectedApps(),
+  apps: string[] = approvers(),
   timeoutMs: number = ProtocolDefaults.DEFAULT_APPROVAL_TIMEOUT_MS,
 ): Promise<ApprovalOutcome> {
   if (apps.length === 0) {
@@ -82,7 +83,7 @@ export function askApps(
           for (const other of handles) if (other !== handle) other.cancel("answered elsewhere");
           resolve(ack.accepted
             ? { approved: true, approvedBy: handle.deviceId }
-            : { approved: false, reason: ack.reason ?? "It was rejected on the phone.", by: handle.deviceId });
+            : { approved: false, reason: ack.reason ?? "It was rejected.", by: handle.deviceId });
         },
         () => {
           if (--silent === 0) resolve({ approved: false, unanswered: true, reason: "Nobody answered on the phone in time." });
@@ -135,6 +136,9 @@ export function createApprovalPermissionProvider(options: {
     }
     return ticket ? { allowed: true as const, meta: { [APPROVAL_META_KEY]: ticket } } : { allowed: true as const };
   };
+  // Nothing ran, so a failed write is only logged.
+  const refuse = (event: "approval_rejected" | "approval_unanswered", toolName: string, args: Record<string, unknown>, by?: string) =>
+    record(toolName, args, by, event).catch((error: Error) => console.warn(`[AUDIT] ${event} not recorded: ${error.message}`));
 
   return {
     authorize: async ({ tool, arguments: args }) => {
@@ -151,18 +155,19 @@ export function createApprovalPermissionProvider(options: {
       const approvalId = randomUUID();
       void options.announce?.(`I need your OK on your phone to ${spoken(toolName, args)}.`).catch(() => undefined);
       void options.notify?.().catch(() => undefined);
-      const outcome = await ask(approvalId, toolName, args);
+      // Only the laptop this call runs on may answer for it, never another one (BRAIN_DECISIONS 30).
+      const outcome = await ask(approvalId, toolName, args, approvers(tool.serverId));
       if (outcome.approved) {
         console.log(`[APPROVAL] approved id=${approvalId} tool=${toolName} by=${outcome.approvedBy}`);
         return allow(toolName, args, ticket(approvalId, outcome.approvedBy, toolName, args));
       }
       if (outcome.unanswered) {
-        void recordRefusal("approval_unanswered", toolName, args);
+        void refuse("approval_unanswered", toolName, args);
         addToInbox({ approvalId, toolName, qualifiedName: tool.qualifiedName, args });
         return { allowed: false, code: "approval_required", message: `${outcome.reason} It is waiting in the app's inbox.` };
       }
       console.log(`[APPROVAL] rejected id=${approvalId} tool=${toolName}`);
-      void recordRefusal("approval_rejected", toolName, args, outcome.by);
+      void refuse("approval_rejected", toolName, args, outcome.by);
       return { allowed: false, code: "approval_rejected", message: outcome.reason };
     },
   };

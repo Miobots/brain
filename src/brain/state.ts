@@ -58,13 +58,23 @@ export function flushState(): Promise<unknown> {
   return writes;
 }
 
-/** Moves state into Postgres. Call once at start, before devices connect. */
+/**
+ * Moves state into Postgres. Call once at start, before devices connect. If the database can't be
+ * reached, state stays in files and Brain still starts; laptop tools refuse anyway, because the
+ * audit log can't be written either.
+ */
 export async function initState(pool: pg.Pool | undefined): Promise<void> {
   db = undefined;
   cache.clear();
   if (!pool) return;
-  await pool.query("CREATE TABLE IF NOT EXISTS brain_state (key text PRIMARY KEY, value jsonb NOT NULL)");
-  const rows = (await pool.query<{ key: string; value: unknown }>("SELECT key, value FROM brain_state")).rows;
+  let rows: { key: string; value: unknown }[];
+  try {
+    await pool.query("CREATE TABLE IF NOT EXISTS brain_state (key text PRIMARY KEY, value jsonb NOT NULL)");
+    rows = (await pool.query<{ key: string; value: unknown }>("SELECT key, value FROM brain_state")).rows;
+  } catch (error) {
+    console.warn(`[STATE] database unreachable, keeping state in files: ${error instanceof Error ? error.message : String(error)}`);
+    return;
+  }
   for (const row of rows) cache.set(row.key, row.value);
   db = pool;
   for (const key of Object.keys(FILES) as StateKey[]) {
