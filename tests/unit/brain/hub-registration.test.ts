@@ -86,6 +86,9 @@ describe("brain hub device registration", () => {
   beforeAll(async () => {
     serverModule = await import("../../../src/brain/server.ts");
     hubModule = await import("../../../src/brain/hub.ts");
+    // Bun shares module state across test files: start from no reminders, so the window below is empty.
+    const reminders = await import("../../../src/brain/reminders.ts");
+    await reminders.initReminders(reminders.memoryReminderStore());
     port = await waitForListening();
   });
 
@@ -99,6 +102,11 @@ describe("brain hub device registration", () => {
     expect(welcome.kind).toBe(Kind.ACK);
     expect(welcome.payload).toMatchObject({ accepted: true });
     expect(serverModule.devices.has("heart-sim-01")).toBe(true);
+
+    // A Heart is sent its reminder window as soon as it is in (B4.2).
+    const window = await receiveEnvelope(client);
+    expect(window.topic).toBe(Topics.SCHED_WINDOW);
+    expect(window.payload).toMatchObject({ occurrences: [] });
 
     const commandPromise = hubModule.sendCommand("heart-sim-01", Topics.VOICE_SPEAK, {
       text: "Assalam o alaikum",

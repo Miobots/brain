@@ -6,6 +6,7 @@ process.env.PORT = "45911";
 process.env.DEV_TOKEN = "test-dev-token";
 
 let serverModule: typeof import("../../../src/brain/server.ts");
+let reminders: typeof import("../../../src/brain/reminders.ts");
 
 function getPort(): number {
     const addr = serverModule?.wss?.address();
@@ -21,16 +22,18 @@ function getPort(): number {
 describe("Event receipts (H3.2)", () => {
     beforeAll(async () => {
         serverModule = await import("../../../src/brain/server.ts");
+        reminders = await import("../../../src/brain/reminders.ts");
         await new Promise((r) => setTimeout(r, 150));
     });
 
-    afterAll(() => {
+    afterAll(async () => {
+        await reminders.initReminders(reminders.memoryReminderStore());
         serverModule.devices.clear();
         serverModule.deviceSeq.clear();
         serverModule.deviceRoles.clear();
     });
 
-    async function connectHeart(deviceId: string): Promise<{ ws: WebSocket; seq: SequenceCounter; received: Envelope[] }> {
+    async function connectHeart(deviceId: string, role: DeviceRole = DeviceRole.HEART): Promise<{ ws: WebSocket; seq: SequenceCounter; received: Envelope[] }> {
         const ws = new WebSocket(`ws://127.0.0.1:${getPort()}/ws`);
         const seq = new SequenceCounter();
         const received: Envelope[] = [];
@@ -39,7 +42,7 @@ describe("Event receipts (H3.2)", () => {
         ws.send(encode(newEnvelope({
             kind: Kind.CMD,
             topic: Topics.SYS_HELLO,
-            payload: { device_id: deviceId, token: serverModule.configuredToken(), protocol_version: 1, role: DeviceRole.HEART },
+            payload: { device_id: deviceId, token: serverModule.configuredToken(), protocol_version: 1, role },
             seq,
         })));
         await new Promise((r) => setTimeout(r, 120));
@@ -77,6 +80,53 @@ describe("Event receipts (H3.2)", () => {
         ws.send(encode(newEnvelope({ kind: Kind.TELEM, topic: Topics.STATE_POSE, payload: { x: 0, y: 0, yaw: 0, confidence: 1 }, seq })));
         await new Promise((r) => setTimeout(r, 150));
 
+        expect(receipts(received)).toEqual([]);
+        ws.close();
+    });
+
+    /** A store whose firing writes wait on `gate`, and fail when it resolves false. */
+    function gatedStore() {
+        const ctl = { gate: new Promise<boolean>(() => {}), release: (_ok: boolean) => {} };
+        ctl.gate = new Promise<boolean>((r) => { ctl.release = r; });
+        const known: import("../../../src/brain/reminders.ts").Reminder =
+            { id: "rem-g", text: "water the plants", rule: { kind: "daily", time: "09:00" }, tz: "UTC", deleted: false, version: 1, updated_ms: 0 };
+        const store = {
+            async all() { return [known]; },
+            async save() {},
+            async recordFiring() { if (!(await ctl.gate)) throw new Error("db down"); return true; },
+            async firings() { return []; },
+        };
+        return { ctl, store };
+    }
+
+    it("a re-sent sched.fired is not confirmed until a copy is stored", async () => {
+        const { ctl, store } = gatedStore();
+        await reminders.initReminders(store);
+        const { ws, seq, received } = await connectHeart("receipt-heart-3");
+        const fired = newEnvelope({ kind: Kind.EVT, topic: Topics.SCHED_FIRED, payload: { occurrence_id: "rem-g@1000" }, seq });
+        ws.send(encode(fired));
+        ws.send(encode({ ...fired, seq: seq.next() }));
+        await new Promise((r) => setTimeout(r, 100));
+        expect(receipts(received)).toEqual([]); // still storing: the robot must keep its copy
+
+        ctl.release(false); // the store fails
+        await new Promise((r) => setTimeout(r, 50));
+        expect(receipts(received)).toEqual([]);
+
+        ctl.gate = Promise.resolve(true); // the database is back; the robot sends it again
+        ws.send(encode({ ...fired, seq: seq.next() }));
+        await new Promise((r) => setTimeout(r, 100));
+        expect(receipts(received)).toEqual([[fired.msg_id]]);
+        ws.close();
+    });
+
+    it("sched.fired from anything but a Heart is ignored", async () => {
+        const { ctl, store } = gatedStore();
+        ctl.gate = Promise.resolve(true);
+        await reminders.initReminders(store);
+        const { ws, seq, received } = await connectHeart("receipt-app", DeviceRole.SYNAPSE);
+        ws.send(encode(newEnvelope({ kind: Kind.EVT, topic: Topics.SCHED_FIRED, payload: { occurrence_id: "rem-g@1000" }, seq })));
+        await new Promise((r) => setTimeout(r, 100));
         expect(receipts(received)).toEqual([]);
         ws.close();
     });
