@@ -31,7 +31,7 @@ import { createHeartbeat, handleAck, handleHeartBeat, sendCommand } from "./hub.
 import { deviceCommands } from "./command-store.ts";
 import { resetSequence, checkSequence } from "./sequence-tracker.ts";
 import { firstDelivery } from "./receipts.ts";
-import { localTimeLine, pushWindow, recordFired } from "./reminders.ts";
+import { handleReminderCommand, isReminderCommand, localTimeLine, onReminderSnapshot, pushWindow, recordFired, reminderView } from "./reminders.ts";
 import { runAgentLoop, speakUnspokenReply } from "./agent.ts";
 import { approvalDesktops, DESKTOP_APPROVAL, devices, deviceRoles, deviceSeq, resolveHeartDeviceId } from "./devices.ts";
 import { deviceGenerations } from "./devices.ts";
@@ -162,6 +162,11 @@ export function relayDevicesToApps(onlyTo?: string): void {
         if (role === DeviceRole.SYNAPSE && (!onlyTo || id === onlyTo)) sendTo(id, Topics.SYS_DEVICES, payload);
     }
 }
+
+// Every reminder change and firing goes to every connected app as one snapshot (S3.1).
+onReminderSnapshot((view) => {
+    for (const [id, role] of deviceRoles) if (role === DeviceRole.SYNAPSE) sendTo(id, Topics.REMINDER_SNAPSHOT, view);
+});
 
 /** Forwards a manifest to every connected app. Heart publishes it; Synapse renders it. */
 export function relayManifestToApps(payload: CapabilityManifestPayload): void {
@@ -793,6 +798,8 @@ if (hello.role === DeviceRole.GANGLION) {
                 }
                 sendTo(deviceId, Topics.CAP_MANIFEST, brainManifest(deviceRoles.values()));
                 relayDevicesToApps(deviceId);
+                const appId = deviceId;
+                void reminderView().then((view) => sendTo(appId, Topics.REMINDER_SNAPSHOT, view), () => undefined);
                 // Approvals nobody answered wait here, not silently cancelled (G2.5).
                 void deliverInbox(deviceId);
                 for (const [topic, cached] of latestRobotTelemetry) {
@@ -921,6 +928,11 @@ if (hello.role === DeviceRole.GANGLION) {
                     ws.send(encode(createAck(envelope, response, outboundSeq)));
                 }
             })();
+        }
+        if (envelope.kind === Kind.CMD && isReminderCommand(envelope.topic)) {
+            void handleReminderCommand(deviceRoles.get(deviceId), envelope.topic, envelope.payload).then((response) => {
+                if (ws.readyState === WebSocket.OPEN) ws.send(encode(createAck(envelope, response, outboundSeq)));
+            });
         }
         if (deviceRoles.get(deviceId) === DeviceRole.HEART && envelope.kind === Kind.TELEM &&
             (envelope.topic === Topics.MAP_SNAPSHOT || envelope.topic === Topics.STATE_POSE || envelope.topic === Topics.STATE_BATTERY)) {
