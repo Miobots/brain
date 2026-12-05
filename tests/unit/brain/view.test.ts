@@ -128,6 +128,27 @@ it("grants the app a view through the robot, and explains every refusal", async 
     expect(logged.mock.calls.flat().join(" ")).not.toContain(payload.ticket);
     logged.mockRestore();
 
+    // Asking again re-grants the same ticket with a later expiry, so one app cannot fill the
+    // robot's ticket table and evict the others; a different app still gets a ticket of its own.
+    const again = next(heart.ws, Topics.VIEW_GRANT, Kind.CMD);
+    const second = ask(app);
+    const regrant = await again;
+    const repeat = regrant.payload as typeof payload;
+    expect(repeat.ticket).toBe(payload.ticket);
+    expect(repeat.expires_at).toBeGreaterThanOrEqual(payload.expires_at);
+    heart.ws.send(encode(createAck(regrant, { accepted: true, stream_url: "http://192.168.1.20:8081/view" }, heart.seq)));
+    expect((await second).view?.ticket).toBe(payload.ticket);
+
+    const otherApp = await connect("view-app-2", DeviceRole.SYNAPSE);
+    const otherSeen = next(heart.ws, Topics.VIEW_GRANT, Kind.CMD);
+    const otherAnswer = ask(otherApp);
+    const otherGrant = await otherSeen;
+    const other = otherGrant.payload as typeof payload;
+    expect(other.app_id).toBe("view-app-2");
+    expect(other.ticket).not.toBe(payload.ticket);
+    heart.ws.send(encode(createAck(otherGrant, { accepted: true, stream_url: "http://192.168.1.20:8081/view" }, heart.seq)));
+    expect((await otherAnswer).view?.ticket).toBe(other.ticket);
+
     // The robot says no: the app hears why.
     const refusedGrant = next(heart.ws, Topics.VIEW_GRANT, Kind.CMD);
     const refused = ask(app);

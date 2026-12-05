@@ -36,6 +36,13 @@ export function ticketHint(ticket: string): string {
 }
 
 /**
+ * One ticket per app: asking again while it is unexpired re-grants the same ticket with a later
+ * expiry (the robot extends it), so an app spamming `view.request` cannot fill the robot's ticket
+ * table and evict everyone else's.
+ */
+const appTickets = new Map<string, { ticket: string; expires_at: number }>();
+
+/**
  * Answers an app's `view.request`. Every refusal is a sentence the app can show as it is.
  * `appId` is the requesting connection's own device id, from its authenticated hello.
  */
@@ -61,11 +68,13 @@ export async function requestView(
         return { accepted: false, reason: camera?.reason ? `The robot's camera is unavailable: ${camera.reason}.` : "The robot has no live camera right now." };
     }
 
+    const held = appTickets.get(appId);
     const grant: ViewGrantPayload = {
-        ticket: mintTicket(),
+        ticket: held && held.expires_at > now() ? held.ticket : mintTicket(),
         app_id: appId,
         expires_at: now() + LiveViewDefaults.TICKET_TTL_MS,
     };
+    appTickets.set(appId, { ticket: grant.ticket, expires_at: grant.expires_at });
     let ack: AckPayload;
     try {
         ack = (await sendCommand(heartId, Topics.VIEW_GRANT, grant)).payload as AckPayload;
