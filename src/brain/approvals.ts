@@ -70,14 +70,28 @@ export function approvers(laptopId?: string): string[] {
  * switch it. Switching off withdraws every request already put to that laptop, so a late click there
  * counts for nothing; the phone can still answer.
  */
-export function handleDesktopApproval(from: string, role: string | undefined, payload: unknown): AckPayload {
+export async function handleDesktopApproval(from: string, role: string | undefined, payload: unknown): Promise<AckPayload> {
   if (role !== DeviceRole.SYNAPSE) return { accepted: false, reason: "Only the app can change who approves." };
   if (!isDesktopApprovalPayload(payload)) return { accepted: false, reason: "Desktop approval needs a device_id and on or off." };
-  if (!setDesktopApproval(payload.device_id, payload.enabled, from)) return { accepted: false, reason: "No laptop is paired with that id." };
+  // "accepted" only once the switch is saved: a restart must not quietly turn a laptop back on.
+  let saved = true;
+  try {
+    if (!(await setDesktopApproval(payload.device_id, payload.enabled, from))) return { accepted: false, reason: "No laptop is paired with that id." };
+  } catch (error) {
+    saved = false;
+    console.warn(`[STATE] desktop approval for ${payload.device_id} not saved: ${error instanceof Error ? error.message : error}`);
+  }
+  // Off takes effect even unsaved (fail-safe); on never does.
   if (!payload.enabled) for (const handle of asking) if (handle.deviceId === payload.device_id) handle.cancel("desktop approval switched off");
   // ponytail: a console line, not a hash-chained row; the protocol has no AuditEvent for this yet.
-  console.log(`[AUDIT] desktop approval ${payload.enabled ? "ON" : "off"} for laptop=${payload.device_id} by=${from}`);
-  return { accepted: true };
+  console.log(`[AUDIT] desktop approval ${payload.enabled ? "ON" : "off"} for laptop=${payload.device_id} by=${from}${saved ? "" : " (not saved)"}`);
+  if (saved) return { accepted: true };
+  return {
+    accepted: false,
+    reason: payload.enabled
+      ? "Could not save the change, so desktop approval stays off. Try again."
+      : "Desktop approval is off for now, but the change could not be saved and it would come back on after a Brain restart. Switch it off again.",
+  };
 }
 
 /** Sends `sys.approval` to every connected app; the first answer wins. */

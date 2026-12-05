@@ -158,11 +158,49 @@ describe("desktop approval needs the human's switch (BRAIN_DECISIONS 30, 31)", (
     } as unknown as pg.Pool;
     await initState(pool);
     pairDevice("db-laptop", "d");
-    expect(setDesktopApproval("db-laptop", true, "some-phone")).toBe(true);
+    expect(await setDesktopApproval("db-laptop", true, "some-phone")).toBe(true);
     await flushState();
 
     await initState(pool); // a restart reads brain_state again
     expect(desktopApprovalEnabled("db-laptop")).toBe(true);
+    await initState(undefined);
+  });
+
+  it("the switch is accepted only once saved: a failed on stays off, a failed off stays off but says so", async () => {
+    const { initState } = await import("../../../src/brain/state.ts");
+    const { desktopApprovalEnabled, listPaired, pairDevice } = await import("../../../src/brain/pairing.ts");
+    const { handleDesktopApproval } = await import("../../../src/brain/approvals.ts");
+    const rows = new Map<string, unknown>();
+    let down = false;
+    const pool = {
+      query: async (sql: string, params: unknown[] = []) => {
+        if (sql.startsWith("SELECT")) return { rows: [...rows].map(([key, value]) => ({ key, value })) };
+        if (sql.startsWith("INSERT")) {
+          if (down) throw new Error("db down");
+          rows.set(params[0] as string, JSON.parse(params[1] as string));
+        }
+        return { rows: [] };
+      },
+    } as unknown as pg.Pool;
+    await initState(pool);
+    pairDevice("flaky-laptop", "f");
+    const flip = (enabled: boolean) => handleDesktopApproval("phone", DeviceRole.SYNAPSE, { device_id: "flaky-laptop", enabled });
+
+    down = true;
+    expect(await flip(true)).toEqual({ accepted: false, reason: "Could not save the change, so desktop approval stays off. Try again." });
+    expect(desktopApprovalEnabled("flaky-laptop")).toBe(false);
+
+    down = false;
+    expect(await flip(true)).toEqual({ accepted: true });
+    down = true;
+    expect((await flip(false)).reason).toContain("could not be saved");
+    expect(desktopApprovalEnabled("flaky-laptop")).toBe(false); // fail-safe: off in force now
+    expect(listPaired().find((p) => p.device_id === "flaky-laptop")?.desktop_approval).toBe(false);
+
+    down = false;
+    expect(await flip(false)).toEqual({ accepted: true });
+    await initState(pool); // a restart: the stored switch is off too
+    expect(desktopApprovalEnabled("flaky-laptop")).toBe(false);
     await initState(undefined);
   });
 });

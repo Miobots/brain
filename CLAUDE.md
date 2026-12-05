@@ -73,7 +73,9 @@ approvals are audit rows too. Tests keep state in a temp folder (`tests/setup.ts
 It is asked alongside the phone only when its hello offers `desktop-approval` **and** its
 `desktop_approval` flag is on (set by `sys.desktop_approval`, from role `synapse` only), and only
 about calls that run on itself. The laptop's own claim never enables it. The flag lives on the
-pairing, off by default; switching it off withdraws that laptop's pending requests at once.
+pairing, off by default; switching it off withdraws that laptop's pending requests at once. The
+switch is ACKed only after it is saved; if the save fails, on is refused and stays off, and off is
+refused with that reason but stays off in memory (fail-safe) until a restart.
 
 **Every event a dialer keeps in its outbox gets an `ACK sys.receipt`, and a re-sent copy is acted on
 once** (ENVELOPE §8). `queuesInOutbox` decides which; `src/brain/receipts.ts` remembers `msg_id`s.

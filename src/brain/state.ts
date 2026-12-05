@@ -53,6 +53,28 @@ export function saveState(key: StateKey, value: unknown): void {
   )).catch((error: Error) => console.warn(`[STATE] could not save ${key}: ${error.message}`));
 }
 
+/**
+ * Like `saveState`, but resolves only once the value is durable and throws if it is not. On a failed
+ * write the memory copy is put back, unless another save has replaced it since.
+ */
+export async function saveStateNow(key: StateKey, value: unknown): Promise<void> {
+  if (!db) return writeFile(key, value); // atomic rename: a failure leaves the old file
+  const previous = cache.get(key);
+  cache.set(key, value);
+  const pool = db;
+  const write = writes.then(() => pool.query(
+    "INSERT INTO brain_state (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+    [key, JSON.stringify(value)],
+  ));
+  writes = write.catch((error: Error) => console.warn(`[STATE] could not save ${key}: ${error.message}`));
+  try {
+    await write;
+  } catch (error) {
+    if (cache.get(key) === value) cache.set(key, previous);
+    throw error;
+  }
+}
+
 /** Waits for queued writes; for tests and shutdown. */
 export function flushState(): Promise<unknown> {
   return writes;
