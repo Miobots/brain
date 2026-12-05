@@ -1,5 +1,5 @@
 import type { WebSocket } from "ws";
-import type { DeviceRole, SequenceCounter } from "@miobots/protocol";
+import { DeviceRole, encode, Kind, newEnvelope, type SequenceCounter } from "@miobots/protocol";
 
 // Connected Hearts by device_id. Kept out of server.ts so hub/tools/agent can import it
 // without evaluating the server (and its listen() side effect).
@@ -45,3 +45,14 @@ export function resolveHeartDeviceId(requested?: string): string {
  * ripple through hub.ts, tools.ts and six test files for no behavioural gain.
  */
 export const deviceSeq = new Map<string, SequenceCounter>();
+
+/** Sends to every connected app, or only to `onlyTo`, each on its own outbound counter. */
+export function sendToApps(topic: string, payload: unknown, onlyTo?: string, kind: Kind = Kind.EVT): void {
+	for (const [id, role] of deviceRoles) {
+		if (role !== DeviceRole.SYNAPSE || (onlyTo !== undefined && id !== onlyTo)) continue;
+		const socket = devices.get(id);
+		const seq = deviceSeq.get(id);
+		if (!socket || !seq || socket.readyState !== socket.OPEN) continue;
+		socket.send(encode(newEnvelope({ kind, topic, payload: payload as never, seq })));
+	}
+}
