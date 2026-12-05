@@ -1,7 +1,7 @@
 import pg from "pg";
 import { randomUUID } from "node:crypto";
 import {
-  DeviceRole, Topics, WEEKDAYS, isReminder, isReminderDeletePayload, isReminderListPayload, isReminderSnoozePayload,
+  DeviceRole, ID_PATTERN, REMINDER_TEXT_MAX, Topics, WEEKDAYS, isReminder, isReminderDeletePayload, isReminderListPayload, isReminderSnoozePayload,
   isSchedFiredPayload, type AckPayload, type ReminderRule, type ReminderView, type ScheduleOccurrence, type SchedWindowPayload,
 } from "@miobots/protocol";
 import type { ToolDefinition } from "../ai/types.ts";
@@ -306,14 +306,11 @@ export async function recordFired(deviceId: string, payload: unknown, firedMs: n
 
 // ---------- create / cancel ----------
 
-const REMINDER_ID = /^[A-Za-z0-9_-]{1,64}$/;
-const MAX_TEXT = 200;
-
 /** Why an id or text cannot be a reminder's (the protocol's rules), or undefined if it can. */
 function reminderProblem(id: unknown, text: unknown): string | undefined {
-  if (typeof id !== "string" || !REMINDER_ID.test(id)) return "A reminder id is 1 to 64 letters, digits, '-' or '_'.";
+  if (typeof id !== "string" || !ID_PATTERN.test(id)) return "A reminder id is 1 to 64 letters, digits, '-' or '_'.";
   if (typeof text !== "string" || !text.trim()) return "A reminder needs some words.";
-  if (text.trim().length > MAX_TEXT) return `A reminder is at most ${MAX_TEXT} characters.`;
+  if (text.trim().length > REMINDER_TEXT_MAX) return `A reminder is at most ${REMINDER_TEXT_MAX} characters.`;
   return undefined;
 }
 
@@ -493,7 +490,7 @@ async function applyReminderCommand(topic: string, payload: unknown, nowMs: numb
       return undefined;
     }
     case Topics.REMINDER_DELETE: {
-      if (!isReminderDeletePayload(payload) || !REMINDER_ID.test(payload.reminder_id)) return "Invalid reminder request.";
+      if (!isReminderDeletePayload(payload)) return "Invalid reminder request.";
       const existing = all.find((r) => r.id === payload.reminder_id);
       if (!existing) return "No such reminder.";
       // Deleting twice is still deleted. Past firings are separate rows and stay (R7).
