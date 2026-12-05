@@ -95,6 +95,7 @@ describe("Event receipts (H3.2)", () => {
             async save() {},
             async recordFiring() { if (!(await ctl.gate)) throw new Error("db down"); return true; },
             async firings() { return []; },
+            async recentFirings() { return []; },
         };
         return { ctl, store };
     }

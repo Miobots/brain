@@ -930,8 +930,9 @@ if (hello.role === DeviceRole.GANGLION) {
             })();
         }
         if (envelope.kind === Kind.CMD && isReminderCommand(envelope.topic)) {
-            void handleReminderCommand(deviceRoles.get(deviceId), envelope.topic, envelope.payload).then((response) => {
-                if (ws.readyState === WebSocket.OPEN) ws.send(encode(createAck(envelope, response, outboundSeq)));
+            const from = deviceId;
+            void handleReminderCommand(deviceRoles.get(from), envelope.topic, envelope.payload).then((response) => {
+                if (devices.get(from) === ws && deviceGenerations.get(from) === generation) ws.send(encode(createAck(envelope, response, outboundSeq)));
             });
         }
         if (deviceRoles.get(deviceId) === DeviceRole.HEART && envelope.kind === Kind.TELEM &&

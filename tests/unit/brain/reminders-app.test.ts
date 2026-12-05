@@ -99,6 +99,53 @@ describe("reminders from the app (S3.1)", () => {
     expect((await app(Topics.REMINDER_SNOOZE, { occurrence_id: `r1@${due}`, minutes: 0 })).accepted).toBe(false);
   });
 
+  it("two quick snoozes leave one occurrence; only the latest firing can be snoozed", async () => {
+    await app(Topics.REMINDER_UPSERT, { reminder_id: "r1", text: "stretch", rule: { freq: "daily", time: "21:00" }, tz: TZ });
+    const older = NOW - 86_400_000;
+    const latest = NOW - 60_000;
+    await recordFired("heart-01", { occurrence_id: `r1@${older}` }, older);
+    await recordFired("heart-01", { occurrence_id: `r1@${latest}` }, latest);
+
+    expect(await app(Topics.REMINDER_SNOOZE, { occurrence_id: `r1@${older}`, minutes: 10 }))
+      .toEqual({ accepted: false, reason: "Only the latest announcement of a reminder can be snoozed." });
+    expect((await app(Topics.REMINDER_SNOOZE, { occurrence_id: `r1@${latest}`, minutes: 10 })).accepted).toBe(true);
+    expect((await app(Topics.REMINDER_SNOOZE, { occurrence_id: `r1@${latest}`, minutes: 5 })).accepted).toBe(true);
+    const snoozed = (await windowFor(NOW)).occurrences.filter((o) => o.due_time_ms < NOW + 3_600_000);
+    expect(snoozed.map((o) => o.due_time_ms)).toEqual([NOW + 300_000]);
+    expect((await store.all())[0]!.snoozes).toEqual([NOW + 300_000]);
+  });
+
+  it("refuses an id or text the protocol would not carry, with the reason", async () => {
+    const base = { reminder_id: "r1", text: "x", rule: { freq: "daily", time: "09:00" }, tz: TZ };
+    for (const reminder_id of ["", "has space", "a/b", "x".repeat(65), "r1@1"]) {
+      expect(await app(Topics.REMINDER_UPSERT, { ...base, reminder_id }))
+        .toEqual({ accepted: false, reason: "A reminder id is 1 to 64 letters, digits, '-' or '_'." });
+    }
+    expect(await app(Topics.REMINDER_UPSERT, { ...base, text: "y".repeat(201) }))
+      .toEqual({ accepted: false, reason: "A reminder is at most 200 characters." });
+    expect((await app(Topics.REMINDER_UPSERT, { ...base, text: ` ${"y".repeat(200)} ` })).accepted).toBe(true);
+    expect((await app(Topics.REMINDER_UPSERT, { ...base, reminder_id: "A-z_9".padEnd(64, "0") })).accepted).toBe(true);
+    expect((await app(Topics.REMINDER_DELETE, { reminder_id: "bad id" })).accepted).toBe(false);
+
+    const { createReminder } = await import("../../../src/brain/reminders.ts");
+    expect((await createReminder("by voice", { kind: "daily", time: "08:00" })).id).toMatch(/^rem-[0-9a-f]{8}$/);
+    await expect(createReminder("z".repeat(201), { kind: "daily", time: "08:00" })).rejects.toThrow("at most 200");
+  });
+
+  it("the view reads only the newest 20 firings, newest first", async () => {
+    const reads: number[] = [];
+    const counting: ReminderStore = {
+      ...store,
+      async firings() { throw new Error("the view must not read the whole history"); },
+      async recentFirings(limit) { reads.push(limit); return store.recentFirings(limit); },
+    };
+    await initReminders(counting);
+    for (let i = 1; i <= 25; i++) await store.recordFiring({ occurrence_id: `r1@${i}`, reminder_id: "r1", fired_ms: i * 1_000 });
+    const ack = await app(Topics.REMINDER_LIST, {});
+    expect(reads).toEqual([20]);
+    expect(view(ack).firings.map((f) => f.fired_at_ms)).toEqual(Array.from({ length: 20 }, (_, i) => (25 - i) * 1_000));
+  });
+
   it("list answers without changing anything", async () => {
     await app(Topics.REMINDER_UPSERT, { reminder_id: "r1", text: "tea", rule: { freq: "weekdays", time: "17:00" }, tz: TZ });
     await settle();

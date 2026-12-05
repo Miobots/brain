@@ -50,6 +50,8 @@ export interface ReminderStore {
   /** True if this occurrence had not been recorded before: a repeated report changes nothing. */
   recordFiring(firing: Firing): Promise<boolean>;
   firings(): Promise<Firing[]>;
+  /** The newest `limit` firings, newest first: what the app is shown, without reading the whole history. */
+  recentFirings(limit: number): Promise<Firing[]>;
 }
 
 export const WINDOW_MS = 72 * 60 * 60 * 1000;
@@ -192,10 +194,18 @@ export function postgresReminderStore(target: string | pg.Pool): ReminderStore &
     async firings() {
       await ready;
       const { rows } = await timed("firings", () => pool.query("SELECT * FROM reminder_firings ORDER BY fired_at"));
-      return rows.map((r) => ({ occurrence_id: r.occurrence_id, reminder_id: r.reminder_id, fired_ms: Number(r.fired_at), ...(r.text ? { text: r.text } : {}) }));
+      return rows.map(firingRow);
+    },
+    async recentFirings(limit) {
+      await ready;
+      const { rows } = await timed("recentFirings", () => pool.query("SELECT * FROM reminder_firings ORDER BY fired_at DESC LIMIT $1", [limit]));
+      return rows.map(firingRow);
     },
   };
 }
+
+const firingRow = (r: Record<string, unknown>): Firing =>
+  ({ occurrence_id: String(r.occurrence_id), reminder_id: String(r.reminder_id), fired_ms: Number(r.fired_at), ...(r.text ? { text: String(r.text) } : {}) });
 
 export function memoryReminderStore(): ReminderStore {
   const reminders = new Map<string, Reminder>();
@@ -209,6 +219,7 @@ export function memoryReminderStore(): ReminderStore {
       return true;
     },
     async firings() { return [...fired.values()].sort((a, b) => a.fired_ms - b.fired_ms); },
+    async recentFirings(limit) { return [...fired.values()].sort((a, b) => b.fired_ms - a.fired_ms).slice(0, limit); },
   };
 }
 
@@ -295,8 +306,21 @@ export async function recordFired(deviceId: string, payload: unknown, firedMs: n
 
 // ---------- create / cancel ----------
 
+const REMINDER_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const MAX_TEXT = 200;
+
+/** Why an id or text cannot be a reminder's (the protocol's rules), or undefined if it can. */
+function reminderProblem(id: unknown, text: unknown): string | undefined {
+  if (typeof id !== "string" || !REMINDER_ID.test(id)) return "A reminder id is 1 to 64 letters, digits, '-' or '_'.";
+  if (typeof text !== "string" || !text.trim()) return "A reminder needs some words.";
+  if (text.trim().length > MAX_TEXT) return `A reminder is at most ${MAX_TEXT} characters.`;
+  return undefined;
+}
+
 export async function createReminder(text: string, rule: Rule, nowMs: number = Date.now()): Promise<Reminder> {
-  const reminder: Reminder = { id: `rem-${randomUUID().slice(0, 8)}`, text, rule, tz: HOUSEHOLD_TZ, deleted: false, version: 1, updated_ms: nowMs };
+  const reminder: Reminder = { id: `rem-${randomUUID().slice(0, 8)}`, text: text.trim(), rule, tz: HOUSEHOLD_TZ, deleted: false, version: 1, updated_ms: nowMs };
+  const problem = reminderProblem(reminder.id, reminder.text);
+  if (problem) throw new Error(problem);
   await store.save(reminder);
   changed();
   return reminder;
@@ -396,7 +420,8 @@ function knownZone(tz: string): boolean {
 /** Every live reminder with its next due time, soonest first, and the recent firings, newest first. */
 export async function reminderView(nowMs: number = Date.now()): Promise<ReminderView> {
   const all = await store.all();
-  const firings = await store.firings();
+  // Only the newest few: an occurrence still ahead that already fired (a snooze, a fast clock) is among them.
+  const firings = await store.recentFirings(RECENT_FIRINGS);
   const fired = new Set(firings.map((f) => f.occurrence_id));
   const reminders = all.filter((r) => !r.deleted).map((r) => {
     // A weekly rule recurs within 7 days; a one-off may be further out.
@@ -407,7 +432,7 @@ export async function reminderView(nowMs: number = Date.now()): Promise<Reminder
   const byId = new Map(all.map((r) => [r.id, r]));
   return {
     reminders,
-    firings: firings.slice(-RECENT_FIRINGS).reverse().map((f) => ({
+    firings: firings.map((f) => ({
       occurrence_id: f.occurrence_id,
       reminder_id: f.reminder_id,
       text: f.text ?? byId.get(f.reminder_id)?.text ?? "A reminder",
@@ -449,6 +474,9 @@ async function applyReminderCommand(topic: string, payload: unknown, nowMs: numb
     case Topics.REMINDER_LIST:
       return isReminderListPayload(payload) ? undefined : "Invalid reminder request.";
     case Topics.REMINDER_UPSERT: {
+      const fields = (typeof payload === "object" && payload ? payload : {}) as Record<string, unknown>;
+      const problem = reminderProblem(fields.reminder_id, fields.text);
+      if (problem) return problem;
       if (!isReminder(payload)) return "Invalid reminder.";
       if (!knownZone(payload.tz)) return "unknown_tz";
       const rule = fromWireRule(payload.rule, payload.tz);
@@ -456,7 +484,6 @@ async function applyReminderCommand(topic: string, payload: unknown, nowMs: numb
       const existing = all.find((r) => r.id === payload.reminder_id);
       if (existing?.deleted) return "That reminder was deleted.";
       const text = payload.text.trim();
-      if (!text) return "A reminder needs some words.";
       // A create sent again after the app was offline is the same reminder, not an edit.
       if (existing && existing.text === text && existing.tz === payload.tz && JSON.stringify(existing.rule) === JSON.stringify(rule)) return undefined;
       await store.save({
@@ -466,7 +493,7 @@ async function applyReminderCommand(topic: string, payload: unknown, nowMs: numb
       return undefined;
     }
     case Topics.REMINDER_DELETE: {
-      if (!isReminderDeletePayload(payload)) return "Invalid reminder request.";
+      if (!isReminderDeletePayload(payload) || !REMINDER_ID.test(payload.reminder_id)) return "Invalid reminder request.";
       const existing = all.find((r) => r.id === payload.reminder_id);
       if (!existing) return "No such reminder.";
       // Deleting twice is still deleted. Past firings are separate rows and stay (R7).
@@ -475,12 +502,16 @@ async function applyReminderCommand(topic: string, payload: unknown, nowMs: numb
     }
     case Topics.REMINDER_SNOOZE: {
       if (!isReminderSnoozePayload(payload)) return "Invalid snooze.";
-      const firing = (await store.firings()).find((f) => f.occurrence_id === payload.occurrence_id);
+      // ponytail: reads the whole firing history, but only on a snooze tap; a per-reminder query if it grows.
+      const firings = await store.firings();
+      const firing = firings.find((f) => f.occurrence_id === payload.occurrence_id);
       if (!firing) return "Only a reminder that has been announced can be snoozed.";
       const reminder = all.find((r) => r.id === firing.reminder_id && !r.deleted);
       if (!reminder) return "That reminder was deleted.";
-      const snoozes = [...(reminder.snoozes ?? []).filter((ms) => ms > nowMs), nowMs + payload.minutes * 60_000];
-      await store.save({ ...reminder, snoozes, version: reminder.version + 1, updated_ms: nowMs });
+      const latest = firings.filter((f) => f.reminder_id === reminder.id).reduce((a, b) => (b.fired_ms > a.fired_ms ? b : a));
+      if (latest.occurrence_id !== firing.occurrence_id) return "Only the latest announcement of a reminder can be snoozed.";
+      // At most one pending snooze per reminder: a second tap (or a retry) moves it, never adds another.
+      await store.save({ ...reminder, snoozes: [nowMs + payload.minutes * 60_000], version: reminder.version + 1, updated_ms: nowMs });
       return undefined;
     }
     default:
