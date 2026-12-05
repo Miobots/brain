@@ -9,9 +9,11 @@ import {
   type ApprovalPayload,
   type ApprovalTicket,
   type JsonObject,
+  isDesktopApprovalPayload,
 } from "@miobots/protocol";
 import { approvalDesktops, devices, deviceRoles } from "./devices.ts";
-import { sendCommandHandle } from "./hub.ts";
+import { sendCommandHandle, type CommandHandle } from "./hub.ts";
+import { desktopApprovalEnabled, setDesktopApproval } from "./pairing.ts";
 import type { MCPToolPermissionProvider } from "../agents/mcp-agent/tool-executor.ts";
 import { killSwitchActive, recordRefusal, recordToolCall } from "./audit.ts";
 import { loadState, saveState } from "./state.ts";
@@ -22,7 +24,8 @@ import { loadState, saveState } from "./state.ts";
  * The only way to approve is an ACK to `sys.approval` from a connection it was sent to: the hub
  * matches it by corr_id *and* by that connection, so a Heart or an utterance cannot answer. It goes
  * to every app, and to the one laptop the call runs on if that laptop offered `desktop-approval`
- * (BRAIN_DECISIONS 30); no other laptop is asked or can answer. Voice may announce; never approve.
+ * **and** a human switched desktop approval on for it from the app (BRAIN_DECISIONS 30, 31); no
+ * other laptop is asked or can answer. Voice may announce; never approve.
  */
 
 export type ApprovalOutcome =
@@ -41,6 +44,8 @@ interface InboxItem {
 }
 
 const inbox = new Map<string, InboxItem>();
+/** `sys.approval` requests still waiting for an answer, so switching a laptop off can withdraw its own. */
+const asking = new Set<CommandHandle>();
 /** Tickets for inbox items a human has since approved, waiting for the re-run to consume them. */
 const preApproved = new Map<string, ApprovalTicket>();
 let runLater: ((qualifiedName: string, args: Record<string, unknown>) => Promise<string>) | undefined;
@@ -49,11 +54,30 @@ let announceLater: ((text: string) => Promise<void>) | undefined;
 const argsDigest = (args: unknown): string => createHash("sha256").update(canonicalJson(args)).digest("hex");
 const callKey = (toolName: string, args: unknown): string => `${toolName}\n${argsDigest(args)}`;
 
-/** Every connected app, plus `laptopId` (the laptop the call runs on) if it offered a desktop approval surface. */
+/**
+ * Every connected app, plus `laptopId` (the laptop the call runs on) if it offered a desktop approval
+ * surface and a human switched it on. The laptop's own claim alone counts for nothing.
+ */
 export function approvers(laptopId?: string): string[] {
   return [...deviceRoles]
-    .filter(([id, role]) => devices.has(id) && (role === DeviceRole.SYNAPSE || (role === DeviceRole.GANGLION && id === laptopId && approvalDesktops.has(id))))
+    .filter(([id, role]) => devices.has(id) && (role === DeviceRole.SYNAPSE ||
+      (role === DeviceRole.GANGLION && id === laptopId && approvalDesktops.has(id) && desktopApprovalEnabled(id))))
     .map(([id]) => id);
+}
+
+/**
+ * `sys.desktop_approval` from a connection with role `role` (BRAIN_DECISIONS 31). Only an app may
+ * switch it. Switching off withdraws every request already put to that laptop, so a late click there
+ * counts for nothing; the phone can still answer.
+ */
+export function handleDesktopApproval(from: string, role: string | undefined, payload: unknown): AckPayload {
+  if (role !== DeviceRole.SYNAPSE) return { accepted: false, reason: "Only the app can change who approves." };
+  if (!isDesktopApprovalPayload(payload)) return { accepted: false, reason: "Desktop approval needs a device_id and on or off." };
+  if (!setDesktopApproval(payload.device_id, payload.enabled, from)) return { accepted: false, reason: "No laptop is paired with that id." };
+  if (!payload.enabled) for (const handle of asking) if (handle.deviceId === payload.device_id) handle.cancel("desktop approval switched off");
+  // ponytail: a console line, not a hash-chained row; the protocol has no AuditEvent for this yet.
+  console.log(`[AUDIT] desktop approval ${payload.enabled ? "ON" : "off"} for laptop=${payload.device_id} by=${from}`);
+  return { accepted: true };
 }
 
 /** Sends `sys.approval` to every connected app; the first answer wins. */
@@ -77,6 +101,8 @@ export function askApps(
   return new Promise((resolve) => {
     let silent = handles.length;
     for (const handle of handles) {
+      asking.add(handle);
+      void handle.ack.catch(() => undefined).finally(() => asking.delete(handle));
       handle.ack.then(
         (envelope) => {
           const ack = envelope.payload as AckPayload;

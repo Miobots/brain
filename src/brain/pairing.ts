@@ -15,6 +15,12 @@ export interface PairedGanglion {
   name: string;
   token_sha256: string;
   paired_at: string;
+  /**
+   * A human switched desktop approval on for this laptop from the app (BRAIN_DECISIONS 31): which
+   * app, and when. Absent means off — the default, also for laptops paired before the switch existed.
+   * It lives on the pairing, so re-pairing or removing the laptop clears it.
+   */
+  desktop_approval?: { by: string; at: string };
 }
 
 interface Pending {
@@ -43,8 +49,24 @@ function save(list: PairedGanglion[]): void {
 const sha256 = (token: string): Buffer => createHash("sha256").update(token).digest();
 
 /** What the app may see about each paired laptop: never its token hash. */
-export function listPaired(): { device_id: string; name: string; paired_at: string }[] {
-  return load().map(({ device_id, name, paired_at }) => ({ device_id, name, paired_at }));
+export function listPaired(): { device_id: string; name: string; paired_at: string; desktop_approval: boolean }[] {
+  return load().map(({ device_id, name, paired_at, desktop_approval }) => ({ device_id, name, paired_at, desktop_approval: Boolean(desktop_approval) }));
+}
+
+/** A human switched desktop approval on for this laptop. Its own `desktop-approval` claim never does. */
+export function desktopApprovalEnabled(deviceId: string): boolean {
+  return Boolean(load().find((entry) => entry.device_id === deviceId)?.desktop_approval);
+}
+
+/** Switches desktop approval for a paired laptop, as app `by` asked. False if no such laptop is paired. */
+export function setDesktopApproval(deviceId: string, enabled: boolean, by: string): boolean {
+  const list = load();
+  const entry = list.find((candidate) => candidate.device_id === deviceId);
+  if (!entry) return false;
+  if (enabled) entry.desktop_approval = { by, at: new Date().toISOString() };
+  else delete entry.desktop_approval;
+  save(list);
+  return true;
 }
 
 export function isPaired(deviceId: string): boolean {
