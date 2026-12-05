@@ -12,7 +12,6 @@ import {
 } from "@miobots/protocol";
 import {
     ackAlert,
-    alertFromBattery,
     alertFromDockFeedback,
     alertFromDockResult,
     alertFromFault,
@@ -130,12 +129,12 @@ describe("alert broker", () => {
         expect(next.alert_id).not.toBe(tip.alert_id);
     });
 
-    it("turns the robot's facts into alerts: tip-over, a failed dock, a low battery once per discharge", () => {
+    it("turns the robot's facts into alerts: tip-over, a failed dock, and a low battery from the robot's own word", () => {
         alertFromFault({ subsystem: "safety_supervisor", code: "TIP_OVER", severity: "error" }, 10);
         alertFromDockResult({ action: "dock", trigger: "command", success: false, attempts: 2, reason: "DOCK_BLOCKED", capture_id: "c1" }, 11);
         alertFromDockResult({ action: "dock", trigger: "command", success: false, attempts: 1, reason: "CANCELLED" }, 12);
         alertFromDockResult({ action: "dock", trigger: "command", success: true, attempts: 1 }, 13);
-        for (const percentage of [30, 24, 22, 20]) alertFromBattery(heart, { percentage, voltage: 11, is_charging: false }, 14);
+        alertFromFault({ subsystem: "power", code: "BATTERY_LOW", severity: "warning" }, 14);
         alertFromDockFeedback({ action: "dock", trigger: "low_battery", phase: "navigating", attempt: 1 }, 15);
         alertFromDockFeedback({ action: "dock", trigger: "command", phase: "navigating", attempt: 1 }, 16);
 
@@ -146,9 +145,15 @@ describe("alert broker", () => {
         expect(low).toMatchObject({ code: "LOW_BATTERY", count: 2, text: "Mio's battery is low, so it is going to its charger." });
         expect(listAlerts()).toHaveLength(3);
 
-        alertFromBattery(heart, { percentage: 40, voltage: 12, is_charging: true }, 20); // charged: armed again
-        alertFromBattery(heart, { percentage: 24, voltage: 11, is_charging: false }, 21);
-        expect(listAlerts()[0]!.count).toBe(3);
+        // The next crossing the robot reports, inside the window, counts on the same alert.
+        alertFromFault({ subsystem: "power", code: "BATTERY_LOW", severity: "warning" }, 21);
+        expect(listAlerts()[0]!).toMatchObject({ code: "LOW_BATTERY", count: 3 });
+        expect(listAlerts()).toHaveLength(3);
+    });
+
+    it("takes the robot's BATTERY_LOW fault off the wire as LOW_BATTERY, not as a fault of its own", () => {
+        handleRobotEvent(heart, event("diag.fault", { subsystem: "power", code: "BATTERY_LOW", severity: "warning" }));
+        expect(listAlerts()).toMatchObject([{ code: "LOW_BATTERY", severity: "warning", count: 1, dedupe_key: "LOW_BATTERY" }]);
     });
 });
 

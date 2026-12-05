@@ -43,7 +43,7 @@ import { clearInbox, deliverInbox } from "./approvals.ts";
 import { auditView, killSwitchActive, setKillSwitch } from "./audit.ts";
 import { setPushToken } from "./push.ts";
 import { describeSituation, recordBattery, robotSituations } from "./context.ts";
-import { alertFromBattery, deliverAlerts } from "./alerts.ts";
+import { deliverAlerts } from "./alerts.ts";
 import { appCommand, handleRobotEvent } from "./robot-runs.ts";
 import {
     handleNavigationFeedback,
@@ -931,7 +931,6 @@ if (hello.role === DeviceRole.GANGLION) {
         }
         if (envelope.kind === Kind.TELEM && envelope.topic === Topics.STATE_BATTERY) {
             if (!recordBattery(deviceId, envelope.payload)) console.log("[SERVER] Invalid state.battery payload");
-            else alertFromBattery(deviceId, envelope.payload, envelope.t_wall_ms);
         }
         // Docking, patrol and alerts (S4): from the robot, its events; from an app, its commands.
         if (deviceRoles.get(deviceId) === DeviceRole.HEART && envelope.kind === Kind.EVT) handleRobotEvent(deviceId, envelope);

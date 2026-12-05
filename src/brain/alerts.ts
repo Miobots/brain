@@ -18,7 +18,13 @@ import { loadState, saveState } from "./state.ts";
 
 /**
  * The alert broker (B8.3, S4.1, S4.2; BRAIN_SPEC R8). The robot reports raw facts — `diag.fault`,
- * `dock.result`, `state.battery`, a low-battery dock run — and this decides what a human sees.
+ * `dock.result`, a low-battery dock run — and this decides what a human sees.
+ *
+ * LOW_BATTERY comes from the robot's own judgement, never a threshold of ours: its `BATTERY_LOW`
+ * `diag.fault` (it crossed its warning level) and its `low_battery` dock run (it crossed its
+ * docking level). The levels are the robot's parameters (HEART_DECISIONS 26), so a copy here would
+ * only drift. `state.battery` raises nothing: every Heart reports `BATTERY_LOW` itself, so a
+ * fallback on the percentage would only be a second, disagreeing opinion.
  *
  * A repeat inside DEDUPE_WINDOW_MS of the same `dedupe_key` raises `count` on the open alert
  * instead of adding one. Alerts live in `brain_state` (BRAIN_DECISIONS 30), so they survive a
@@ -31,15 +37,12 @@ import { loadState, saveState } from "./state.ts";
  */
 
 export const DEDUPE_WINDOW_MS = 10 * 60_000;
-/** HEART_DECISIONS 26: warn at 25 %; the robot docks itself at 15 %. */
-export const LOW_BATTERY_PCT = 25;
-const LOW_BATTERY_CLEAR_PCT = 30;
+/** The `diag.fault` code a Heart reports when its battery crosses its own warning level. */
+export const BATTERY_LOW_FAULT = "BATTERY_LOW";
 const KEEP = 200;
 const RANK: Record<AlertSeverity, number> = { info: 0, warning: 1, critical: 2 };
 
 let alerts: AlertPayload[] | undefined; // newest first
-/** Devices already warned of low battery in this discharge. */
-const warnedLow = new Set<string>();
 
 function all(): AlertPayload[] {
     if (!alerts) {
@@ -57,7 +60,6 @@ function changed(alert: AlertPayload, onlyTo?: string): void {
 /** Forgets what is in memory, so the next use reads storage again; for tests. */
 export function resetAlerts(): void {
     alerts = undefined;
-    warnedLow.clear();
 }
 
 export function listAlerts(): AlertPayload[] {
@@ -116,6 +118,7 @@ export function deliverAlerts(appId: string): void {
 
 export function alertFromFault(payload: unknown, at_ms: number): void {
     if (!isFaultPayload(payload)) return;
+    if (payload.code === BATTERY_LOW_FAULT) return void raiseAlert(lowBattery("Mio's battery is low.", at_ms));
     const tipped = payload.code === AlertCodes.TIP_OVER;
     raiseAlert({
         severity: tipped ? AlertSeverity.CRITICAL : payload.severity === "error" ? AlertSeverity.WARNING : AlertSeverity.INFO,
@@ -155,17 +158,6 @@ export function alertFromDockFeedback(payload: unknown, at_ms: number): void {
     if (!isDockFeedbackPayload(payload) || payload.trigger !== "low_battery") return;
     if (payload.phase !== "navigating" || payload.attempt !== 1) return; // once per run
     raiseAlert(lowBattery("Mio's battery is low, so it is going to its charger.", at_ms));
-}
-
-export function alertFromBattery(deviceId: string, payload: unknown, at_ms: number): void {
-    if (!isBatteryPayload(payload)) return;
-    if (payload.is_charging || payload.percentage > LOW_BATTERY_CLEAR_PCT) {
-        warnedLow.delete(deviceId);
-        return;
-    }
-    if (payload.percentage >= LOW_BATTERY_PCT || warnedLow.has(deviceId)) return;
-    warnedLow.add(deviceId);
-    raiseAlert(lowBattery(`Mio's battery is at ${Math.round(payload.percentage)}%.`, at_ms));
 }
 
 function lowBattery(text: string, at_ms: number): NewAlert {
