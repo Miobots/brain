@@ -22,7 +22,7 @@ export function brainManifest(connectedRoles: Iterable<DeviceRole>): CapabilityM
                 ? { state: "available" }
                 : { state: "unavailable", reason: "The laptop daemon isn't running." },
             [BrainCapabilities.SMART_HOME]: { state: "unavailable", reason: "Smart home isn't set up yet." },
-            [BrainCapabilities.MEMORY]: { state: "unavailable", reason: "Memory isn't built yet." },
+            [BrainCapabilities.MEMORY]: { state: "available" },
         },
     };
 }

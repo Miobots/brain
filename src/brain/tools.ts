@@ -19,6 +19,7 @@ import { killSwitchActive } from "./audit.ts";
 import { notifyApprovalWaiting } from "./push.ts";
 import type { MCPAgentResult } from "../agents/mcp-agent/types.ts";
 import { cancelReminderTool, listRemindersTool, setReminderTool } from "./reminders.ts";
+import { queryMemoryTool } from "./memory.ts";
 
 /**
  * Returns the deterministic authenticated Heart target for hardware tool commands.
@@ -241,6 +242,7 @@ export const toolRegistry: Record<string, ToolDefinition> = {
   set_reminder: setReminderTool,
   list_reminders: listRemindersTool,
   cancel_reminder: cancelReminderTool,
+  query_memory: queryMemoryTool,
 };
 
 function getTargetDeviceId(value: unknown): string {

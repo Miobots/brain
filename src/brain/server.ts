@@ -21,6 +21,7 @@ import {
     isPairPayload,
     newEnvelope,
     queuesInOutbox,
+    CaptureUpload,
     type AckPayload,
     type HelloPayload,
     type CapabilityManifestPayload,
@@ -54,6 +55,7 @@ import { MCPAgentRunner } from "../agents/mcp-agent/agent.ts";
 import { discoverMCPTools } from "../agents/mcp-agent/tools.ts";
 import type { MCPCallOptions, MCPModelRole } from "../agents/mcp-agent/types.ts";
 import { speakTool } from "./tools.ts";
+import { handleCaptureUpload, memoryReply, recordCapture, recordSighting } from "./memory.ts";
 
 export { devices, deviceSeq };
 
@@ -185,6 +187,8 @@ brainManifestTimer.unref?.();
 
 export const httpServer = http.createServer((req, res) => {
     res.setHeader("Content-Type", "application/json");
+
+    if (req.method === "PUT" && req.url?.startsWith(CaptureUpload.PATH_PREFIX)) return void handleCaptureUpload(req, res);
 
     if (req.method === "POST" && req.url === "/dev/mcp-agent") {
         const token = process.env.MCP_DEV_HTTP_TOKEN;
@@ -356,7 +360,8 @@ export const httpServer = http.createServer((req, res) => {
 
             try {
                 const targetDeviceId = resolveHeartDeviceId(device_id as string | undefined);
-                const response = await runAgentLoop({
+                // "Where is X?" is answered from memory rows alone: zero rows, zero model calls (B3.4).
+                const response = await memoryReply(text.trim()) ?? await runAgentLoop({
                     text: text.trim(),
                     deviceId: targetDeviceId,
                     situation: describeSituation(robotSituations.get(targetDeviceId), {
@@ -822,7 +827,9 @@ if (hello.role === DeviceRole.GANGLION) {
         // sched.fired is exempt: it is confirmed only once stored, and storing it twice is harmless.
         const confirm = queuesInOutbox(envelope.kind, envelope.topic);
         const isFiring = envelope.kind === Kind.EVT && envelope.topic === Topics.SCHED_FIRED;
-        if (confirm && !isFiring && !firstDelivery(envelope.msg_id)) {
+        // Memory events too: stored idempotently, then confirmed, so a failed store is retried by the robot.
+        const isMemory = envelope.kind === Kind.EVT && (envelope.topic === Topics.OBS_CAPTURE || envelope.topic === Topics.OBS_SIGHTING);
+        if (confirm && !isFiring && !isMemory && !firstDelivery(envelope.msg_id)) {
             sendTo(deviceId, Topics.SYS_RECEIPT, { msg_ids: [envelope.msg_id] }, Kind.ACK);
             return;
         }
@@ -948,6 +955,15 @@ if (hello.role === DeviceRole.GANGLION) {
             void recordFired(from, envelope.payload, envelope.t_wall_ms).then((stored) => {
                 if (stored) sendTo(from, Topics.SYS_RECEIPT, { msg_ids: [msgId] }, Kind.ACK);
             });
+            return;
+        }
+        if (isMemory) {
+            if (deviceRoles.get(deviceId) !== DeviceRole.HEART) return;
+            const [msgId, from] = [envelope.msg_id, deviceId];
+            const stored = envelope.topic === Topics.OBS_CAPTURE
+                ? recordCapture(from, envelope.payload, envelope.t_wall_ms)
+                : recordSighting(from, msgId, envelope.payload, envelope.t_wall_ms);
+            void stored.then((ok) => { if (ok) sendTo(from, Topics.SYS_RECEIPT, { msg_ids: [msgId] }, Kind.ACK); });
             return;
         }
         // Only after it has been handled: a receipt is what lets the sender delete it.
