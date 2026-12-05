@@ -523,8 +523,10 @@ export async function labelNext(label: (c: CaptureRow) => Promise<Labelled> = la
       `${latencyMs !== undefined ? ` (${latencyMs} ms, ${tokens} tokens)` : ""}`);
     return "labelled";
   } catch (error) {
-    console.log(`[MEMORY] could not label ${capture.capture_id}: ${error instanceof Error ? error.message : error}`);
-    await store.labelFailed(capture.capture_id).catch(() => undefined);
+    const message = error instanceof Error ? error.message : String(error);
+    console.log(`[MEMORY] could not label ${capture.capture_id}: ${message}`);
+    // A busy or unreachable provider is not the picture's fault: only other failures use up its tries.
+    if (!/^(rate_limited|timeout|provider_unreachable):/.test(message)) await store.labelFailed(capture.capture_id).catch(() => undefined);
     return "failed";
   }
 }

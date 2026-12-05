@@ -137,6 +137,9 @@ describe("captures in, labels out (B3.2, B0.7, B3.7)", () => {
 
     const crash = await labelNext(async () => { throw new Error("killed halfway"); });
     expect(crash).toBe("failed");
+    expect(store.captures.get("01JCAP2")!.attempts).toBe(1);
+    await labelNext(async () => { throw new Error("rate_limited: try again in 6s"); });
+    expect(store.captures.get("01JCAP2")!.attempts).toBe(1); // the provider was busy, not the picture bad
     expect(store.captures.get("01JCAP2")!.processed_at).toBeUndefined(); // still there for after the restart
 
     const done = await labelNext(async () => ({ objects: [{ label: "glasses", aliases: ["chashma"], place: "on the coffee table" }, { label: "mug", aliases: [] }] }));
