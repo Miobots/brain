@@ -188,7 +188,9 @@ brainManifestTimer.unref?.();
 export const httpServer = http.createServer((req, res) => {
     res.setHeader("Content-Type", "application/json");
 
-    if (req.method === "PUT" && req.url?.startsWith(CaptureUpload.PATH_PREFIX)) return void handleCaptureUpload(req, res);
+    if (req.method === "PUT" && req.url?.startsWith(CaptureUpload.PATH_PREFIX)) {
+        return void handleCaptureUpload(req, res).catch((error: unknown) => console.log(`[MEMORY] upload handler: ${String(error)}`));
+    }
 
     if (req.method === "POST" && req.url === "/dev/mcp-agent") {
         const token = process.env.MCP_DEV_HTTP_TOKEN;

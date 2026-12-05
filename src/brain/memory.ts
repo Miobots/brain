@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, unlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type http from "node:http";
 import pg from "pg";
@@ -36,6 +36,10 @@ export interface CaptureRow {
   height: number;
   /** The picture on disk; absent until uploaded, and again after the retention trim. */
   path?: string;
+  /** Brain time the picture arrived: retention counts from here, not from the robot's clock. */
+  uploaded_at?: number;
+  /** Brain time of the last failed labelling; the worker takes untried and least recently tried pictures first. */
+  tried_at?: number;
   processed_at?: number;
   trimmed_at?: number;
   attempts: number;
@@ -63,9 +67,14 @@ export interface MemoryStore {
   addCapture(capture: CaptureRow): Promise<void>;
   capture(id: string): Promise<CaptureRow | undefined>;
   setPicture(id: string, path: string): Promise<void>;
-  /** The oldest uploaded picture not yet labelled, skipping ones that failed too often. */
+  /**
+   * The next uploaded picture not yet labelled, skipping ones that failed too often: never-tried
+   * first, oldest shot first; then the least recently tried, so one picture that keeps failing
+   * never holds up the rest.
+   */
   nextUnlabelled(): Promise<CaptureRow | undefined>;
-  labelFailed(id: string): Promise<void>;
+  /** Moves the picture behind the others; `countsAsTry` uses up one of its tries. */
+  labelFailed(id: string, countsAsTry: boolean): Promise<void>;
   /**
    * Writes the rows, closes the windows they supersede and — with `captureId` — supersedes the robot's
    * own rows for that picture and marks it processed, all at once: a crash repeats a picture, never loses one.
@@ -73,15 +82,18 @@ export interface MemoryStore {
   addObjects(rows: ObjectRow[], captureId?: string): Promise<void>;
   /** Latest sightings whose label matches any term, newest first. */
   find(terms: string[]): Promise<ObjectRow[]>;
-  /** Forgets the picture of every capture shot before `beforeMs`; returns the files to delete. */
-  trimPictures(beforeMs: number): Promise<string[]>;
+  /** Pictures that arrived (Brain time) before `beforeMs` and still have a file. */
+  picturesBefore(beforeMs: number): Promise<Array<{ capture_id: string; path: string }>>;
+  /** Clears the picture's path, once its file is gone: a crash between the two leaves it to be trimmed again. */
+  forgetPicture(id: string): Promise<void>;
 }
 
 // ---------- the alias map and the match ----------
 
 /** One thing per line, every name it goes by. The first is what the vision model is asked to call it. */
 const ALIAS_GROUPS: string[][] = [
-  ["glasses", "spectacles", "eyeglasses", "sunglasses", "chashma", "chashmah", "chasma", "chashmay", "ainak", "enak", "عینک", "چشمہ"],
+  ["glasses", "spectacles", "eyeglasses", "reading glasses", "chashma", "chashmah", "chasma", "chashmay", "ainak", "enak", "عینک", "چشمہ"],
+  ["sunglasses", "shades", "dhoop ka chashma"],
   ["keys", "key", "keychain", "chabi", "chaabi", "chabiyan", "chabian", "چابی", "چابیاں"],
   ["phone", "mobile", "cellphone", "smartphone", "fon", "فون", "موبائل"],
   ["mug", "cup", "pyala", "piyala", "کپ", "مگ"],
@@ -92,10 +104,14 @@ const ALIAS_GROUPS: string[][] = [
   ["bag", "thaila", "basta", "بیگ"],
 ];
 
+function aliasGroup(words: string): string[] | undefined {
+  return ALIAS_GROUPS.find((names) => names.includes(words)) ?? ALIAS_GROUPS.find((names) => names.includes(words.split(/\s+/).at(-1)!));
+}
+
 /** Every name to search for: the alias group the item belongs to, or the item itself. */
 export function searchTerms(item: string): string[] {
   const words = item.trim().toLowerCase();
-  const group = ALIAS_GROUPS.find((names) => names.includes(words) || names.includes(words.split(/\s+/).at(-1)!));
+  const group = aliasGroup(words);
   return group ? [...new Set([words, ...group])] : [words];
 }
 
@@ -141,6 +157,7 @@ CREATE TABLE IF NOT EXISTS captures (
   height       integer NOT NULL,
   path         text,
   uploaded_at  bigint,
+  tried_at     bigint,
   processed_at bigint,
   trimmed_at   bigint,
   attempts     integer NOT NULL DEFAULT 0,
@@ -148,6 +165,7 @@ CREATE TABLE IF NOT EXISTS captures (
   updated_at   bigint  NOT NULL,
   deleted      boolean NOT NULL DEFAULT false
 );
+ALTER TABLE captures ADD COLUMN IF NOT EXISTS tried_at bigint;
 CREATE INDEX IF NOT EXISTS captures_unlabelled ON captures (t_event) WHERE path IS NOT NULL AND processed_at IS NULL;
 CREATE TABLE IF NOT EXISTS objects (
   id          text    PRIMARY KEY,
@@ -179,7 +197,8 @@ function captureFrom(r: Row): CaptureRow {
   return {
     capture_id: String(r.capture_id), device_id: String(r.device_id), t_event: Number(r.t_event), t_learned: Number(r.t_learned),
     pose: r.pose as Pose, region_id: str(r.region_id), mime: String(r.mime), bytes: Number(r.bytes), sha256: String(r.sha256),
-    width: Number(r.width), height: Number(r.height), path: str(r.path), processed_at: num(r.processed_at),
+    width: Number(r.width), height: Number(r.height), path: str(r.path), uploaded_at: num(r.uploaded_at),
+    tried_at: num(r.tried_at), processed_at: num(r.processed_at),
     trimmed_at: num(r.trimmed_at), attempts: Number(r.attempts),
   };
 }
@@ -224,11 +243,13 @@ export function postgresMemoryStore(target: string | pg.Pool): MemoryStore & { r
     async nextUnlabelled() {
       const [row] = await query("nextUnlabelled",
         `SELECT * FROM captures WHERE path IS NOT NULL AND processed_at IS NULL AND attempts < ${MAX_ATTEMPTS} AND NOT deleted
-         ORDER BY t_event LIMIT 1`);
+         ORDER BY tried_at NULLS FIRST, t_event LIMIT 1`);
       return row ? captureFrom(row) : undefined;
     },
-    async labelFailed(id) {
-      await query("labelFailed", "UPDATE captures SET attempts = attempts + 1, updated_at = $2, version = version + 1 WHERE capture_id = $1", [id, Date.now()]);
+    async labelFailed(id, countsAsTry) {
+      await query("labelFailed",
+        "UPDATE captures SET attempts = attempts + $3, tried_at = $2, updated_at = $2, version = version + 1 WHERE capture_id = $1",
+        [id, Date.now(), countsAsTry ? 1 : 0]);
     },
     async addObjects(rows, captureId) {
       await ready;
@@ -273,13 +294,14 @@ export function postgresMemoryStore(target: string | pg.Pool): MemoryStore & { r
          ORDER BY t_event DESC LIMIT 5`, [terms]);
       return rows.map(objectFrom);
     },
-    async trimPictures(beforeMs) {
+    async picturesBefore(beforeMs) {
+      const rows = await query("picturesBefore", "SELECT capture_id, path FROM captures WHERE uploaded_at < $1 AND path IS NOT NULL", [beforeMs]);
+      return rows.map((r) => ({ capture_id: String(r.capture_id), path: String(r.path) }));
+    },
+    async forgetPicture(id) {
       const now = Date.now();
-      const rows = await query("trimPictures",
-        `WITH old AS (SELECT capture_id, path FROM captures WHERE t_event < $1 AND path IS NOT NULL FOR UPDATE)
-         UPDATE captures SET path = NULL, trimmed_at = $2, updated_at = $2, version = captures.version + 1
-         FROM old WHERE captures.capture_id = old.capture_id RETURNING old.path AS old_path`, [beforeMs, now]);
-      return rows.map((r) => String(r.old_path));
+      await query("forgetPicture",
+        "UPDATE captures SET path = NULL, trimmed_at = $2, updated_at = $2, version = version + 1 WHERE capture_id = $1 AND path IS NOT NULL", [id, now]);
     },
   };
 }
@@ -293,13 +315,16 @@ export function memoryMemoryStore(): MemoryStore & { captures: Map<string, Captu
     objects,
     async addCapture(c) { if (!captures.has(c.capture_id)) captures.set(c.capture_id, { ...c }); },
     async capture(id) { const c = captures.get(id); return c && { ...c }; },
-    async setPicture(id, path) { const c = captures.get(id); if (c) c.path = path; },
+    async setPicture(id, path) { const c = captures.get(id); if (c) Object.assign(c, { path, uploaded_at: Date.now() }); },
     async nextUnlabelled() {
       return [...captures.values()]
         .filter((c) => c.path && c.processed_at === undefined && c.attempts < MAX_ATTEMPTS)
-        .sort((a, b) => a.t_event - b.t_event)[0];
+        .sort((a, b) => (a.tried_at ?? -Infinity) - (b.tried_at ?? -Infinity) || a.t_event - b.t_event)[0];
     },
-    async labelFailed(id) { const c = captures.get(id); if (c) c.attempts++; },
+    async labelFailed(id, countsAsTry) {
+      const c = captures.get(id);
+      if (c) Object.assign(c, { attempts: c.attempts + (countsAsTry ? 1 : 0), tried_at: Date.now() });
+    },
     async addObjects(rows, captureId) {
       for (const o of rows) {
         if (objects.some((x) => x.id === o.id)) continue;
@@ -321,16 +346,13 @@ export function memoryMemoryStore(): MemoryStore & { captures: Map<string, Captu
         .sort((a, b) => b.t_event - a.t_event)
         .slice(0, 5);
     },
-    async trimPictures(beforeMs) {
-      const paths: string[] = [];
-      for (const c of captures.values()) {
-        if (c.t_event < beforeMs && c.path) {
-          paths.push(c.path);
-          delete c.path;
-          c.trimmed_at = Date.now();
-        }
-      }
-      return paths;
+    async picturesBefore(beforeMs) {
+      return [...captures.values()].filter((c) => c.path && c.uploaded_at !== undefined && c.uploaded_at < beforeMs)
+        .map((c) => ({ capture_id: c.capture_id, path: c.path! }));
+    },
+    async forgetPicture(id) {
+      const c = captures.get(id);
+      if (c?.path) { delete c.path; c.trimmed_at = Date.now(); }
     },
   };
 }
@@ -408,17 +430,43 @@ export async function recordSighting(deviceId: string, msgId: string, payload: u
 const EXTENSIONS: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" };
 
 /**
- * `PUT /v1/captures/<id>` with the robot's own token. Only a capture the Brain was told about is
- * accepted, and only the exact bytes it was told about (`CaptureUpload` in the protocol).
+ * `PUT /v1/captures/<id>` (`CaptureUpload` in the protocol). Only a capture the Brain was told about
+ * is accepted, and only the exact bytes it was told about.
+ *
+ * Auth, honestly: the protocol says the robot's own device token, but per-Heart tokens do not exist
+ * yet, so this checks the shared dev token. What stops a token holder from planting a picture is the
+ * SHA-256 match against the announcement over the robot's authenticated socket, and first upload wins.
+ *
+ * Never rejects: a client that drops mid-upload, or a path that is not valid %-encoding, is answered
+ * (when there is still someone to answer) instead of escaping as an unhandled rejection.
  */
 export async function handleCaptureUpload(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   const reply = (status: number, body: Record<string, unknown>) => {
     req.resume(); // drain whatever was not read, so the connection is not left hanging
+    if (res.headersSent || res.writableEnded) return;
     res.writeHead(status);
     res.end(JSON.stringify(body));
   };
+  // A drop while the store is still being asked emits "error" before anything reads the body: listened
+  // to here, it surfaces as the read below throwing instead of an uncaught error event.
+  req.on("error", () => undefined);
+  try {
+    await receiveCapture(req, reply);
+  } catch (error) {
+    // Reading the body is the only thing left unguarded below: a dropped client lands here.
+    console.log(`[MEMORY] upload ${req.url} failed: ${error instanceof Error ? error.message : error}`);
+    reply(400, { error: "Upload interrupted" });
+  }
+}
+
+async function receiveCapture(req: http.IncomingMessage, reply: (status: number, body: Record<string, unknown>) => void): Promise<void> {
   if (req.headers.authorization !== `Bearer ${config.devToken}`) return reply(401, { error: "Unauthorized" });
-  const id = decodeURIComponent((req.url ?? "").slice(CaptureUpload.PATH_PREFIX.length).split("?")[0]!);
+  let id: string;
+  try {
+    id = decodeURIComponent((req.url ?? "").slice(CaptureUpload.PATH_PREFIX.length).split("?")[0]!);
+  } catch {
+    return reply(400, { error: "Bad capture id" });
+  }
   let capture: CaptureRow | undefined;
   try {
     capture = SAFE_ID.test(id) ? await store.capture(id) : undefined;
@@ -441,9 +489,11 @@ export async function handleCaptureUpload(req: http.IncomingMessage, res: http.S
     return reply(409, { error: "Length or SHA-256 does not match the announcement" });
   }
   try {
+    // Pictures of someone's home: readable by the Brain's user only.
     const path = join(capturesDir(), `${id}.${EXTENSIONS[capture.mime] ?? "bin"}`);
-    await mkdir(capturesDir(), { recursive: true });
-    await writeFile(path, body);
+    await mkdir(capturesDir(), { recursive: true, mode: 0o700 });
+    await chmod(capturesDir(), 0o700);
+    await writeFile(path, body, { mode: 0o600 });
     await store.setPicture(id, path);
   } catch (error) {
     return reply(503, { error: `could not store: ${error instanceof Error ? error.message : error}` });
@@ -468,8 +518,30 @@ export const VISION_PROMPT =
   "Reply with JSON only, no other text: " +
   '{"objects":[{"label":"glasses","aliases":["spectacles","chashma"],"where":"on the coffee table"}]}. ' +
   "label: one common English noun, lowercase, as a person would say it. aliases: other English names and the Roman Urdu name. " +
-  "where: a few words naming the furniture it is on or next to, or \"\". If you are not sure what something is, leave it out. " +
+  "where: two to five plain words naming the furniture it is on or next to, like \"on the coffee table\", or \"\". If you are not sure what something is, leave it out. " +
   'Nothing worth listing: {"objects":[]}.';
+
+/**
+ * The only words a stored place may use. The vision model reads a picture anyone could hold up to the
+ * camera, so its free text is never passed on: a place made of anything else is dropped, and the
+ * answer falls back to the room's name.
+ */
+const PLACE_WORDS = new Set((
+  "on in under underneath next to near beside behind by inside top of front the a an its " +
+  "table coffee dining side bedside desk bed sofa couch chair armchair stool bench shelf bookshelf shelves cabinet cupboard " +
+  "wardrobe closet drawer drawers dresser nightstand counter countertop kitchen floor rug carpet mat tv stand unit " +
+  "window windowsill sill door box basket tray sink stove fridge cushion pillow blanket rack hook ottoman bag"
+).split(" "));
+
+/** "on the coffee table" stays; anything with a word outside {@link PLACE_WORDS} is dropped whole. */
+export function cleanPlace(where: unknown): string | undefined {
+  if (typeof where !== "string") return undefined;
+  const words = where.toLowerCase().trim().split(/\s+/);
+  return words.length >= 2 && words.length <= 6 && words.every((w) => PLACE_WORDS.has(w)) ? words.join(" ") : undefined;
+}
+
+/** A label or alias: a few letters-only words. The match uses them; nothing else would. */
+const NAME = /^[\p{L}\p{M}]+(?: [\p{L}\p{M}]+){0,3}$/u;
 
 /** The model's reply as object names, or throws: a reply nobody can read is retried, not stored as "nothing". */
 export function parseLabels(text: string): Labelled["objects"] {
@@ -483,10 +555,12 @@ export function parseLabels(text: string): Labelled["objects"] {
     const r = o as Record<string, unknown>;
     const label = typeof r.label === "string" ? r.label.trim().toLowerCase() : "";
     // One object in one picture is one row: two of the same in one frame are one sighting.
-    if (!label || label.length > 60 || seen.has(label)) return [];
+    if (label.length > 40 || !NAME.test(label) || seen.has(label)) return [];
     seen.add(label);
-    const aliases = Array.isArray(r.aliases) ? r.aliases.filter((a): a is string => typeof a === "string").map((a) => a.trim().toLowerCase()).slice(0, 10) : [];
-    const place = typeof r.where === "string" && r.where.trim() ? r.where.trim().slice(0, 80) : undefined;
+    const aliases = Array.isArray(r.aliases)
+      ? r.aliases.filter((a): a is string => typeof a === "string").map((a) => a.trim().toLowerCase()).filter((a) => a.length <= 30 && NAME.test(a)).slice(0, 10)
+      : [];
+    const place = cleanPlace(r.where);
     return [{ label, aliases, ...(place ? { place } : {}) }];
   }).slice(0, 20);
 }
@@ -507,8 +581,18 @@ export async function labelPicture(capture: CaptureRow): Promise<Labelled> {
 let wakeWorker: () => void = () => {};
 let workerRunning = false;
 
-/** Labels one picture. Exported for tests; the loop below is all that calls it in the Brain. */
-export async function labelNext(label: (c: CaptureRow) => Promise<Labelled> = labelPicture): Promise<"labelled" | "failed" | "idle"> {
+/** Not the picture's fault and no use retrying soon: no vision key, or a rejected one. */
+const UNAVAILABLE = /^(not_configured|auth):/;
+/** Not the picture's fault: a busy or unreachable provider. Retried soon, tries untouched. */
+const BUSY = /^(rate_limited|provider_unreachable):/;
+
+/**
+ * Labels one picture. Exported for tests; the loop below is all that calls it in the Brain.
+ * "unavailable" and "busy" are the provider's state, so the picture keeps its tries and its place.
+ * A timeout may be the picture (a huge one) or the provider: it keeps its tries but goes behind the
+ * others. Anything else (an unreadable reply, a rejected request) uses up a try and goes behind.
+ */
+export async function labelNext(label: (c: CaptureRow) => Promise<Labelled> = labelPicture): Promise<"labelled" | "failed" | "busy" | "unavailable" | "idle"> {
   const capture = await store.nextUnlabelled();
   if (!capture) return "idle";
   try {
@@ -525,8 +609,9 @@ export async function labelNext(label: (c: CaptureRow) => Promise<Labelled> = la
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.log(`[MEMORY] could not label ${capture.capture_id}: ${message}`);
-    // A busy or unreachable provider is not the picture's fault: only other failures use up its tries.
-    if (!/^(rate_limited|timeout|provider_unreachable):/.test(message)) await store.labelFailed(capture.capture_id).catch(() => undefined);
+    if (UNAVAILABLE.test(message)) return "unavailable";
+    if (BUSY.test(message)) return "busy";
+    await store.labelFailed(capture.capture_id, !message.startsWith("timeout:")).catch(() => undefined);
     return "failed";
   }
 }
@@ -535,18 +620,22 @@ export async function labelNext(label: (c: CaptureRow) => Promise<Labelled> = la
  * A loop over unlabelled pictures inside the Brain process — no job queue (BRAIN_DECISIONS 25). Off the
  * request path: a slow label delays a memory, never a reply. Sleeps until an upload wakes it.
  */
-export function startCaptureWorker(idleMs = 30_000, failedPauseMs = 10_000): void {
+export function startCaptureWorker(idleMs = 30_000, failedPauseMs = 10_000, maxPauseMs = 5 * 60_000): void {
   if (workerRunning) return;
   workerRunning = true;
   void (async () => {
+    let pause = failedPauseMs;
     for (;;) {
       const outcome = await labelNext().catch((error: Error) => {
         console.log(`[MEMORY] worker: ${error.message}`);
-        return "failed" as const;
+        return "busy" as const;
       });
-      if (outcome === "labelled") continue;
+      if (outcome === "labelled") { pause = failedPauseMs; continue; }
+      // Backs off while failures repeat, so a dead key or a provider outage costs a call every few minutes, not every few seconds.
+      const wait = outcome === "idle" ? idleMs : outcome === "unavailable" ? maxPauseMs : pause;
+      if (outcome !== "idle") pause = Math.min(pause * 2, maxPauseMs);
       await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, outcome === "idle" ? idleMs : failedPauseMs);
+        const timer = setTimeout(resolve, wait);
         timer.unref?.();
         wakeWorker = () => { clearTimeout(timer); resolve(); };
       });
@@ -565,11 +654,28 @@ export function retentionDays(): number {
 }
 
 /** Deletes pictures past the window. Object rows are never deleted by age. */
+/**
+ * Deletes pictures that arrived (Brain time) more than the window ago. The robot's clock is not used:
+ * a wrong one would keep a picture forever or delete it on arrival. Object rows are never deleted by age.
+ * The file goes first and the row after, so a crash in between leaves a row that is simply trimmed again.
+ */
 export async function trimOldPictures(nowMs: number = Date.now()): Promise<number> {
-  const paths = await store.trimPictures(nowMs - retentionDays() * DAY_MS);
-  for (const path of paths) await unlink(path).catch(() => undefined);
-  if (paths.length) console.log(`[MEMORY] trimmed ${paths.length} picture(s) older than ${retentionDays()} days`);
-  return paths.length;
+  let trimmed = 0;
+  for (const { capture_id, path } of await store.picturesBefore(nowMs - retentionDays() * DAY_MS)) {
+    try {
+      await unlink(path);
+    } catch (error) {
+      // Already gone (a crash after the unlink last time) is done; anything else is tried next hour.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        console.log(`[MEMORY] could not delete ${path}: ${(error as Error).message}`);
+        continue;
+      }
+    }
+    await store.forgetPicture(capture_id);
+    trimmed++;
+  }
+  if (trimmed) console.log(`[MEMORY] trimmed ${trimmed} picture(s) older than ${retentionDays()} days`);
+  return trimmed;
 }
 
 export function startRetentionTrim(everyMs = 60 * 60 * 1000): void {
@@ -589,28 +695,47 @@ export interface MemoryQuestion {
   /** Just the thing ("chashma"). */
   item: string;
   lang: "en" | "ur";
+  /** "my keys", "ammi ka chashma": somebody's thing, so a question for memory even if never seen. */
+  possessive: boolean;
 }
 
-const NOT_THINGS = new Set(["you", "u", "we", "i", "it", "he", "she", "they", "mio", "me", "us", "everyone", "everybody", "tum", "aap", "ap", "main", "hum"]);
+const NOT_THINGS = new Set([
+  "you", "u", "we", "i", "it", "he", "she", "they", "mio", "me", "us", "everyone", "everybody", "tum", "aap", "ap", "main", "hum",
+  "this", "that", "there", "here", "everything", "something",
+  // People are not in object memory.
+  "mom", "mum", "mother", "dad", "father", "ammi", "abbu", "abu", "wife", "husband", "son", "daughter", "brother", "sister",
+  "baby", "family", "friend", "friends", "kids", "children", "bhai", "behen", "beta", "beti",
+]);
 
-/** "where are my glasses?" / "ammi ka chashma kahan hai?" → the thing asked about, or undefined. */
+const POSSESSIVE = /^(?:my|our|his|her|their|mera|meri|mere|hamara|hamari|hamare|apna|apni|apne)\s|\S+'s\s|\s(?:ka|ki|ke|کا|کی|کے)\s/;
+
+/**
+ * "where are my glasses?" / "have you seen my keys?" / "ammi ka chashma kahan hai?" → the thing asked
+ * about, or undefined. Hearing the shape is not enough to answer from memory: {@link memoryReply}
+ * also wants a thing, not a place or a plan.
+ */
 export function parseMemoryQuestion(text: string): MemoryQuestion | undefined {
-  const t = text.toLowerCase().replace(/[?!.،؟]+/g, " ").replace(/\s+/g, " ").trim().replace(/^(?:mio|hey mio)\s*,?\s*/, "");
+  const t = text.toLowerCase().replace(/[?!.،؟]+/g, " ").replace(/\s+/g, " ").trim()
+    .replace(/^(?:hey\s+)?mio\s*,?\s*/, "")
+    // "do you know where my keys are" → "where is my keys"
+    .replace(/^(?:do you know|can you tell me|could you tell me|any idea|you know)\s+where\s+(.+?)\s+(?:is|are|went|was|were)$/, "where is $1");
   let phrase: string | undefined;
   let lang: MemoryQuestion["lang"] = "en";
-  const en = /^where(?:'s| is| are| did (?:i|you) (?:leave|put|see)| have (?:i|you) (?:left|put|seen)| was| were)\s+(.+)$/.exec(t);
+  const en = /^(?:where(?:'s| is| are| did (?:i|you|we) (?:leave|put|see|keep)| have (?:i|you|we) (?:left|put|seen|kept)| was| were)|(?:have|did) you (?:seen|see|spotted|spot|noticed|notice))\s+(.+)$/.exec(t);
   const ur = /^(.+?)\s+(?:kahan|kahaan|kahan pe|kidhar|کہاں|کدھر)(?:\s|$)/.exec(t);
+  const urSeen = /^(?:kya\s+)?(?:(?:tum|aap|ap|tu)\s+ne\s+)?(.+?)\s+(?:dekha|dekhi|dekhe|dekhay|دیکھا|دیکھی)(?:\s|$)/.exec(t);
   if (en) phrase = en[1]!;
   else if (ur) [phrase, lang] = [ur[1]!, "ur"];
+  else if (urSeen) [phrase, lang] = [urSeen[1]!, "ur"];
   if (!phrase) return undefined;
-  phrase = phrase.replace(/\s+(?:last|now|today|kept|gone)$/, "").trim();
+  phrase = phrase.replace(/(?:\s+(?:last|now|today|kept|gone|anywhere|around|lately|recently|kahin|rakha|rakhi|rakhe))+$/, "").trim();
   // The thing itself: after the last possessive, without "my"/"mera".
   const item = phrase
     .split(/\s+(?:ka|ki|ke|کا|کی|کے)\s+/).at(-1)!
-    .replace(/^(?:(?:my|the|our|your|a|an|his|her|their|mera|meri|mere|hamara|hamari|apna|apni|\S+'s)\s+)+/, "")
+    .replace(/^(?:(?:my|the|our|your|a|an|his|her|their|mera|meri|mere|hamara|hamari|hamare|apna|apni|apne|\S+'s)\s+)+/, "")
     .trim();
   if (!item || NOT_THINGS.has(item) || item.split(" ").length > 4) return undefined;
-  return { phrase, item, lang };
+  return { phrase, item, lang, possessive: POSSESSIVE.test(`${phrase} `) };
 }
 
 function ago(ms: number, lang: "en" | "ur"): string {
@@ -623,7 +748,8 @@ function ago(ms: number, lang: "en" | "ur"): string {
   return n === 0 ? "just now" : `about ${n} ${unit}${n === 1 ? "" : "s"} ago`;
 }
 
-const room = (id: string) => id.replace(/[_-]/g, " ");
+/** "living_room" → "living room"; nothing but letters, digits and spaces reaches the sentence. */
+const room = (id: string) => id.replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 
 /** The sentence for one row, in the asker's language. No model: the row is the whole answer. */
 export function describeSighting(q: MemoryQuestion, row: ObjectRow, nowMs: number = Date.now()): string {
@@ -656,14 +782,18 @@ export async function answerFromMemory(q: MemoryQuestion, nowMs: number = Date.n
 }
 
 /**
- * For phrasings `parseMemoryQuestion` does not catch. A miss throws with a `userMessage`, which ends the
- * agent's turn with that sentence and no further model call (agent.ts).
+ * For phrasings `parseMemoryQuestion` does not catch. Its answer, hit or miss, is thrown as a
+ * `userMessage`, which ends the agent's turn with that sentence and no further model call (agent.ts).
+ * Chosen over returning it to the model: the sentence holds words the vision model wrote about a
+ * picture, and a reply that never goes back to a model cannot steer one; nor can the model reword a
+ * place it was given. The cost: "where are my keys, and turn on the light" answers only the keys.
  */
 export const queryMemoryTool: ToolDefinition = {
   name: "query_memory",
   description:
-    "Look up where the robot last saw an object (glasses, keys, phone, medicine...). Use it for any question about where something is. " +
-    "Say its answer exactly as given; never guess a place it did not give.",
+    "Look up where the robot last saw a household object (glasses, keys, phone, medicine...). " +
+    "Only for small things the robot could have seen at home — not for places, cities, people or plans. " +
+    "Its answer is said to the user as is and ends your turn.",
   parameters: {
     type: "object",
     properties: {
@@ -676,16 +806,21 @@ export const queryMemoryTool: ToolDefinition = {
     const item = typeof args.item === "string" ? args.item.trim().toLowerCase() : "";
     if (!item) throw new Error("Missing 'item' for query_memory");
     const lang = args.lang === "ur" ? "ur" : "en";
-    const answer = await answerFromMemory({ phrase: item, item, lang });
-    if (!answer.found) throw Object.assign(new Error("no rows"), { userMessage: answer.text });
-    return { answer: answer.text };
+    const answer = await answerFromMemory({ phrase: item, item, lang, possessive: false });
+    throw Object.assign(new Error(answer.found ? "answered from memory" : "no rows"), { userMessage: answer.text });
   },
 };
 
-/** For `/dev/utterance`: an agent-shaped answer when the words are a "where is X?" question, else undefined. */
+/**
+ * For `/dev/utterance`: an agent-shaped answer when the words ask where a *thing* is, else undefined
+ * and the agent handles it. A thing is a name in the alias map, a label already seen, or somebody's
+ * ("my", "ammi ka"). So "where is Lahore?" and "where are we going for dinner?" go to the agent, while
+ * "where is my passport?" with nothing seen is "I have no record of that" with zero model calls.
+ */
 export async function memoryReply(text: string): Promise<AgentResponse | undefined> {
   const question = parseMemoryQuestion(text);
   if (!question) return undefined;
   const answer = await answerFromMemory(question);
+  if (!answer.found && !question.possessive && !aliasGroup(question.item)) return undefined;
   return { ok: true, text: answer.text, correlationId: randomUUID(), iterations: 0, toolCalls: [] };
 }
