@@ -4,6 +4,7 @@ import { Topics, isSchedFiredPayload, type ScheduleOccurrence, type SchedWindowP
 import type { ToolDefinition } from "../ai/types.ts";
 import { sendCommand } from "./hub.ts";
 import { devices, deviceRoles } from "./devices.ts";
+import { createPool } from "./audit.ts";
 
 /**
  * Reminders (B4.1–B4.3). The Brain owns the rule; the robot only ever sees moments.
@@ -142,10 +143,9 @@ CREATE TABLE IF NOT EXISTS reminder_firings (
   learned_at    bigint NOT NULL
 );`;
 
-export function postgresReminderStore(connectionString: string): ReminderStore & { ready: Promise<void> } {
-  // ponytail: own pool for now; move to the shared createPool once brain PR #42 lands.
-  const pool = new pg.Pool({ connectionString, max: 3 });
-  pool.on("error", (error) => console.warn(`[REMINDERS] database connection error: ${error.message}`));
+/** On the Brain's shared pool (`createPool` in audit.ts); a connection string gets a pool of its own. */
+export function postgresReminderStore(target: string | pg.Pool): ReminderStore & { ready: Promise<void> } {
+  const pool = typeof target === "string" ? createPool(target) : target;
   const ready = pool.query(SCHEMA).then(() => undefined);
   const timed = async <T>(label: string, run: () => Promise<T>): Promise<T> => {
     // Neon sleeps when idle; a slow first query after a quiet spell is that, not a bug (B3.1).
