@@ -95,9 +95,9 @@ describe("the robot owns the past (B4.3, R7)", () => {
     expect((await reminderFirings()).map((f) => f.occurrence_id)).toEqual([first!.occurrence_id]);
   });
 
-  it("a firing of a reminder this Brain does not know is not confirmed or stored", async () => {
-    expect(await recordFired("heart-01", { occurrence_id: "rem-unknown@1000" }, Date.now())).toBe(false);
-    expect(await reminderFirings()).toEqual([]);
+  it("a firing of a reminder this Brain does not know is still recorded and confirmed", async () => {
+    expect(await recordFired("heart-01", { occurrence_id: "rem-unknown@1000" }, 5_000)).toBe(true);
+    expect(await reminderFirings()).toEqual([{ occurrence_id: "rem-unknown@1000", reminder_id: "rem-unknown", fired_ms: 5_000 }]);
   });
 
   it("a malformed report is confirmed and ignored", async () => {

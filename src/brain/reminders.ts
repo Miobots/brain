@@ -260,9 +260,9 @@ export async function pushWindowToHearts(): Promise<void> {
 
 /**
  * `sched.fired` from a robot. Recorded once per occurrence, however many times it is reported;
- * the firing stands even if the reminder has since been cancelled. Resolves true when the caller
- * may confirm it: stored (now or before), or malformed. False — not stored, or a reminder this
- * Brain does not know — means no receipt, so the robot keeps it and sends it again.
+ * the firing stands even if the reminder has since been cancelled, or is unknown here (a Brain that
+ * restarted on the memory store): the robot announced it, so it is a fact (R7). Resolves false only
+ * when it could not be stored — then the caller must not confirm it, so the robot sends it again.
  */
 export async function recordFired(deviceId: string, payload: unknown, firedMs: number): Promise<boolean> {
   if (!isSchedFiredPayload(payload)) {
@@ -271,13 +271,10 @@ export async function recordFired(deviceId: string, payload: unknown, firedMs: n
   }
   const reminderId = payload.occurrence_id.split("@")[0]!;
   try {
-    const reminder = (await store.all()).find((r) => r.id === reminderId);
-    if (!reminder) {
-      console.log(`[REMINDERS] ignoring sched.fired ${payload.occurrence_id} from ${deviceId}: no reminder ${reminderId}`);
-      return false;
-    }
     const fresh = await store.recordFiring({ occurrence_id: payload.occurrence_id, reminder_id: reminderId, fired_ms: firedMs });
-    console.log(`[REMINDERS] ${fresh ? "fired" : "already recorded"} ${payload.occurrence_id} "${reminder.text}" at ${new Date(firedMs).toISOString()} on ${deviceId}`);
+    const reminder = (await store.all()).find((r) => r.id === reminderId);
+    const what = reminder ? `"${reminder.text}"` : `(unknown reminder ${reminderId})`;
+    console.log(`[REMINDERS] ${fresh ? "fired" : "already recorded"} ${payload.occurrence_id} ${what} at ${new Date(firedMs).toISOString()} on ${deviceId}`);
     return true;
   } catch (error) {
     console.log(`[REMINDERS] could not record ${payload.occurrence_id}: ${error instanceof Error ? error.message : error}`);
