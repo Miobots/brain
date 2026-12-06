@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { loadState, saveState } from "./state.ts";
+import { loadState, saveState, saveStateNow } from "./state.ts";
 import { ProtocolDefaults, type AckPayload } from "@miobots/protocol";
 
 /**
@@ -15,6 +15,12 @@ export interface PairedGanglion {
   name: string;
   token_sha256: string;
   paired_at: string;
+  /**
+   * A human switched desktop approval on for this laptop from the app (BRAIN_DECISIONS 31): which
+   * app, and when. Absent means off — the default, also for laptops paired before the switch existed.
+   * It lives on the pairing, so re-pairing or removing the laptop clears it.
+   */
+  desktop_approval?: { by: string; at: string };
 }
 
 interface Pending {
@@ -42,9 +48,40 @@ function save(list: PairedGanglion[]): void {
 
 const sha256 = (token: string): Buffer => createHash("sha256").update(token).digest();
 
+/**
+ * Laptops switched off whose switch could not be saved. Off fails safe: they stay off until the Brain
+ * restarts, even though the stored pairing still says on.
+ */
+const offUnsaved = new Set<string>();
+
 /** What the app may see about each paired laptop: never its token hash. */
-export function listPaired(): { device_id: string; name: string; paired_at: string }[] {
-  return load().map(({ device_id, name, paired_at }) => ({ device_id, name, paired_at }));
+export function listPaired(): { device_id: string; name: string; paired_at: string; desktop_approval: boolean }[] {
+  return load().map(({ device_id, name, paired_at, desktop_approval }) =>
+    ({ device_id, name, paired_at, desktop_approval: Boolean(desktop_approval) && !offUnsaved.has(device_id) }));
+}
+
+/** A human switched desktop approval on for this laptop. Its own `desktop-approval` claim never does. */
+export function desktopApprovalEnabled(deviceId: string): boolean {
+  return !offUnsaved.has(deviceId) && Boolean(load().find((entry) => entry.device_id === deviceId)?.desktop_approval);
+}
+
+/**
+ * Switches desktop approval for a paired laptop, as app `by` asked, and resolves once that is saved.
+ * False if no such laptop is paired. Throws if it could not be saved: then on stays off, and off is
+ * off in memory anyway (`offUnsaved`) but would come back on after a restart.
+ */
+export async function setDesktopApproval(deviceId: string, enabled: boolean, by: string): Promise<boolean> {
+  const list = load().map((entry) => ({ ...entry })); // a copy: the stored list must stay as it was if the save fails
+  const entry = list.find((candidate) => candidate.device_id === deviceId);
+  if (!entry) return false;
+  if (enabled) entry.desktop_approval = { by, at: new Date().toISOString() };
+  else {
+    delete entry.desktop_approval;
+    offUnsaved.add(deviceId);
+  }
+  await saveStateNow("paired_ganglions", list);
+  offUnsaved.delete(deviceId);
+  return true;
 }
 
 export function isPaired(deviceId: string): boolean {

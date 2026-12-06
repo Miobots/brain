@@ -31,7 +31,7 @@ import { createHeartbeat, handleAck, handleHeartBeat, sendCommand } from "./hub.
 import { deviceCommands } from "./command-store.ts";
 import { resetSequence, checkSequence } from "./sequence-tracker.ts";
 import { firstDelivery } from "./receipts.ts";
-import { localTimeLine, pushWindow, recordFired } from "./reminders.ts";
+import { handleReminderCommand, isReminderCommand, localTimeLine, onReminderSnapshot, pushWindow, recordFired, reminderView } from "./reminders.ts";
 import { runAgentLoop, speakUnspokenReply } from "./agent.ts";
 import { approvalDesktops, DESKTOP_APPROVAL, devices, deviceRoles, deviceSeq, resolveHeartDeviceId } from "./devices.ts";
 import { deviceGenerations } from "./devices.ts";
@@ -39,7 +39,7 @@ import { mcpConnectionManager } from "../agents/mcp-agent/manager.ts";
 import type { MCPAuthenticatedPeer } from "../agents/mcp-agent/types.ts";
 import { brainManifest } from "./capabilities.ts";
 import { cancelPairing, confirmPairing, isPairedToken, listPaired, requestPairing } from "./pairing.ts";
-import { clearInbox, deliverInbox } from "./approvals.ts";
+import { clearInbox, deliverInbox, handleDesktopApproval } from "./approvals.ts";
 import { auditView, killSwitchActive, setKillSwitch } from "./audit.ts";
 import { setPushToken } from "./push.ts";
 import { describeSituation, recordBattery, robotSituations } from "./context.ts";
@@ -163,6 +163,11 @@ export function relayDevicesToApps(onlyTo?: string): void {
         if (role === DeviceRole.SYNAPSE && (!onlyTo || id === onlyTo)) sendTo(id, Topics.SYS_DEVICES, payload);
     }
 }
+
+// Every reminder change and firing goes to every connected app as one snapshot (S3.1).
+onReminderSnapshot((view) => {
+    for (const [id, role] of deviceRoles) if (role === DeviceRole.SYNAPSE) sendTo(id, Topics.REMINDER_SNAPSHOT, view);
+});
 
 /** Forwards a manifest to every connected app. Heart publishes it; Synapse renders it. */
 export function relayManifestToApps(payload: CapabilityManifestPayload): void {
@@ -794,6 +799,8 @@ if (hello.role === DeviceRole.GANGLION) {
                 }
                 sendTo(deviceId, Topics.CAP_MANIFEST, brainManifest(deviceRoles.values()));
                 relayDevicesToApps(deviceId);
+                const appId = deviceId;
+                void reminderView().then((view) => sendTo(appId, Topics.REMINDER_SNAPSHOT, view), () => undefined);
                 // Approvals nobody answered wait here, not silently cancelled (G2.5).
                 void deliverInbox(deviceId);
                 for (const [topic, cached] of latestRobotTelemetry) {
@@ -885,6 +892,13 @@ if (hello.role === DeviceRole.GANGLION) {
                 relayDevicesToApps();
             })();
         }
+        if (envelope.kind === Kind.CMD && envelope.topic === Topics.SYS_DESKTOP_APPROVAL) {
+            const from = deviceId;
+            void handleDesktopApproval(from, deviceRoles.get(from), envelope.payload).then((response) => {
+                if (devices.get(from) === ws && deviceGenerations.get(from) === generation) ws.send(encode(createAck(envelope, response, outboundSeq)));
+                relayDevicesToApps(); // also after an unsaved off: the app shows what is in force
+            });
+        }
         if (deviceRoles.get(deviceId) === DeviceRole.SYNAPSE && envelope.kind === Kind.CMD && envelope.topic === Topics.SYS_AUDIT) {
             void (async () => {
                 let response: AckPayload;
@@ -927,6 +941,12 @@ if (hello.role === DeviceRole.GANGLION) {
         if (envelope.kind === Kind.CMD && envelope.topic === Topics.VIEW_REQUEST) {
             const from = deviceId;
             void requestView(from, deviceRoles.get(from), envelope.payload, latestManifests).then((response) => {
+                if (devices.get(from) === ws && deviceGenerations.get(from) === generation) ws.send(encode(createAck(envelope, response, outboundSeq)));
+            });
+        }
+        if (envelope.kind === Kind.CMD && isReminderCommand(envelope.topic)) {
+            const from = deviceId;
+            void handleReminderCommand(deviceRoles.get(from), envelope.topic, envelope.payload).then((response) => {
                 if (devices.get(from) === ws && deviceGenerations.get(from) === generation) ws.send(encode(createAck(envelope, response, outboundSeq)));
             });
         }
