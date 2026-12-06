@@ -28,7 +28,7 @@ function open(): Promise<{ client: WebSocket; next: () => Promise<ReturnType<typ
     const waiters: ((message: ReturnType<typeof decode>) => void)[] = [];
     client.on("message", (raw) => {
       const message = decode(raw instanceof ArrayBuffer ? Buffer.from(raw) : Array.isArray(raw) ? Buffer.concat(raw) : raw);
-      if (message.topic === Topics.SYS_HEARTBEAT || message.topic === Topics.CAP_MANIFEST) return;
+      if (message.topic === Topics.SYS_HEARTBEAT || message.topic === Topics.CAP_MANIFEST || message.topic === Topics.REMINDER_SNAPSHOT) return;
       if (message.topic === Topics.SYS_DEVICES) {
         deviceLists.push(message.payload);
         return;
