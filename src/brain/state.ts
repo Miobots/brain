@@ -3,8 +3,8 @@ import { dirname } from "node:path";
 import type pg from "pg";
 
 /**
- * Small Brain state that must survive a restart: the paired laptops, the push tokens and the
- * approval inbox (BRAIN_DECISIONS 30). Each is one JSON document.
+ * Small Brain state that must survive a restart: the paired laptops, the push tokens, the
+ * approval inbox and the alerts (BRAIN_DECISIONS 30). Each is one JSON document.
  *
  * Without a database each document is a file, as before. With one (`initState(pool)`), documents
  * live in `brain_state`, are read once at start into memory, and every save writes through. A file
@@ -15,6 +15,7 @@ const FILES: Record<string, () => string> = {
   paired_ganglions: () => process.env.PAIRED_GANGLIONS_FILE ?? "data/paired-ganglions.json",
   push_tokens: () => process.env.PUSH_TOKENS_FILE ?? "data/push-tokens.json",
   approval_inbox: () => process.env.APPROVAL_INBOX_FILE ?? "data/approval-inbox.json",
+  alerts: () => process.env.ALERTS_FILE ?? "data/alerts.json",
 };
 export type StateKey = keyof typeof FILES;
 

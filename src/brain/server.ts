@@ -44,6 +44,8 @@ import { clearInbox, deliverInbox, handleDesktopApproval } from "./approvals.ts"
 import { auditView, killSwitchActive, setKillSwitch } from "./audit.ts";
 import { setPushToken } from "./push.ts";
 import { describeSituation, recordBattery, robotSituations } from "./context.ts";
+import { deliverAlerts } from "./alerts.ts";
+import { appCommand, handleRobotEvent } from "./robot-runs.ts";
 import {
     handleNavigationFeedback,
     handleNavigationResult,
@@ -810,6 +812,7 @@ if (hello.role === DeviceRole.GANGLION) {
                 void reminderView().then((view) => sendTo(appId, Topics.REMINDER_SNAPSHOT, view), () => undefined);
                 // Approvals nobody answered wait here, not silently cancelled (G2.5).
                 void deliverInbox(deviceId);
+                deliverAlerts(deviceId);
                 for (const [topic, cached] of latestRobotTelemetry) {
                     if (devices.has(cached.sourceId) && Date.now() - cached.atMs < 30_000) {
                         sendTo(deviceId, topic, cached.payload, Kind.TELEM);
@@ -966,6 +969,11 @@ if (hello.role === DeviceRole.GANGLION) {
         if (envelope.kind === Kind.TELEM && envelope.topic === Topics.STATE_BATTERY) {
             if (!recordBattery(deviceId, envelope.payload)) console.log("[SERVER] Invalid state.battery payload");
         }
+        // Docking, patrol and alerts (S4): from the robot, its events; from an app, its commands.
+        if (deviceRoles.get(deviceId) === DeviceRole.HEART && envelope.kind === Kind.EVT) handleRobotEvent(deviceId, envelope);
+        const runAnswer = deviceRoles.get(deviceId) === DeviceRole.SYNAPSE && envelope.kind === Kind.CMD ? appCommand(deviceId, envelope) : undefined;
+        const appId = deviceId;
+        if (runAnswer) void runAnswer.then((ack) => { if (devices.get(appId) === ws) ws.send(encode(createAck(envelope, ack, outboundSeq))); });
         if (envelope.kind === Kind.EVT && envelope.topic === Topics.NAV_FEEDBACK) {
             handleNavigationFeedback(deviceId, envelope);
         }

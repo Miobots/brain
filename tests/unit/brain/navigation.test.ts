@@ -133,6 +133,13 @@ describe("Brain navigation lifecycle", () => {
         expect(activeNavigationGoals.size).toBe(0);
     });
 
+    it("explains a goal refused because the robot is docking or on its charger", () => {
+        expect(new NavigationRefusalError("docking").userMessage)
+            .toBe("I can't go there right now because the robot is currently docking.");
+        expect(new NavigationRefusalError("docked").userMessage)
+            .toBe("I can't go there right now because I'm on my charger. Undock me first.");
+    });
+
     it("ignores events with a mismatched correlation ID", async () => {
         const connection = connectDevice();
         const started = navigateTo(deviceId, "kitchen");

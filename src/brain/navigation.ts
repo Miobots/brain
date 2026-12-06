@@ -232,8 +232,17 @@ function refusalMessage(reason: string, details: Record<string, unknown>): strin
     if (reason === "active_fault") {
         return "I can't go there right now because the robot has an active fault.";
     }
-    if (reason === "mid_docking") {
+    if (reason === "docking" || reason === "mid_docking") {
         return "I can't go there right now because the robot is currently docking.";
+    }
+    if (reason === "battery_critical") {
+        return "I can't go anywhere right now: my battery is almost empty. Please put me on my charger.";
+    }
+    if (reason === "navigation_unavailable") {
+        return "I can't go there right now because my navigation isn't running yet.";
+    }
+    if (reason === "docked") {
+        return "I can't go there right now because I'm on my charger. Undock me first.";
     }
     return `I can't go there right now (${reason.replaceAll("_", " ")}).`;
 }
