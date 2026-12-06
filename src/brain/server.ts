@@ -54,6 +54,7 @@ import { MCPAgentRunner } from "../agents/mcp-agent/agent.ts";
 import { discoverMCPTools } from "../agents/mcp-agent/tools.ts";
 import type { MCPCallOptions, MCPModelRole } from "../agents/mcp-agent/types.ts";
 import { speakTool } from "./tools.ts";
+import { requestView } from "./view.ts";
 
 export { devices, deviceSeq };
 
@@ -935,6 +936,13 @@ if (hello.role === DeviceRole.GANGLION) {
                     ws.send(encode(createAck(envelope, response, outboundSeq)));
                 }
             })();
+        }
+        // Live view (SIM.H7): only an app may ask, and only a Heart is ever sent the grant (view.ts).
+        if (envelope.kind === Kind.CMD && envelope.topic === Topics.VIEW_REQUEST) {
+            const from = deviceId;
+            void requestView(from, deviceRoles.get(from), envelope.payload, latestManifests).then((response) => {
+                if (devices.get(from) === ws && deviceGenerations.get(from) === generation) ws.send(encode(createAck(envelope, response, outboundSeq)));
+            });
         }
         if (envelope.kind === Kind.CMD && isReminderCommand(envelope.topic)) {
             const from = deviceId;
