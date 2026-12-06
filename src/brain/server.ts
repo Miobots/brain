@@ -21,6 +21,7 @@ import {
     isPairPayload,
     newEnvelope,
     queuesInOutbox,
+    CaptureUpload,
     type AckPayload,
     type HelloPayload,
     type CapabilityManifestPayload,
@@ -31,7 +32,7 @@ import { createHeartbeat, handleAck, handleHeartBeat, sendCommand } from "./hub.
 import { deviceCommands } from "./command-store.ts";
 import { resetSequence, checkSequence } from "./sequence-tracker.ts";
 import { firstDelivery } from "./receipts.ts";
-import { localTimeLine, pushWindow, recordFired } from "./reminders.ts";
+import { handleReminderCommand, isReminderCommand, localTimeLine, onReminderSnapshot, pushWindow, recordFired, reminderView } from "./reminders.ts";
 import { runAgentLoop, speakUnspokenReply } from "./agent.ts";
 import { approvalDesktops, DESKTOP_APPROVAL, devices, deviceRoles, deviceSeq, resolveHeartDeviceId } from "./devices.ts";
 import { deviceGenerations } from "./devices.ts";
@@ -39,7 +40,7 @@ import { mcpConnectionManager } from "../agents/mcp-agent/manager.ts";
 import type { MCPAuthenticatedPeer } from "../agents/mcp-agent/types.ts";
 import { brainManifest } from "./capabilities.ts";
 import { cancelPairing, confirmPairing, isPairedToken, listPaired, requestPairing } from "./pairing.ts";
-import { clearInbox, deliverInbox } from "./approvals.ts";
+import { clearInbox, deliverInbox, handleDesktopApproval } from "./approvals.ts";
 import { auditView, killSwitchActive, setKillSwitch } from "./audit.ts";
 import { setPushToken } from "./push.ts";
 import { describeSituation, recordBattery, robotSituations } from "./context.ts";
@@ -56,6 +57,8 @@ import { MCPAgentRunner } from "../agents/mcp-agent/agent.ts";
 import { discoverMCPTools } from "../agents/mcp-agent/tools.ts";
 import type { MCPCallOptions, MCPModelRole } from "../agents/mcp-agent/types.ts";
 import { speakTool } from "./tools.ts";
+import { handleCaptureUpload, memoryReply, recordCapture, recordSighting } from "./memory.ts";
+import { requestView } from "./view.ts";
 
 export { devices, deviceSeq };
 
@@ -165,6 +168,11 @@ export function relayDevicesToApps(onlyTo?: string): void {
     }
 }
 
+// Every reminder change and firing goes to every connected app as one snapshot (S3.1).
+onReminderSnapshot((view) => {
+    for (const [id, role] of deviceRoles) if (role === DeviceRole.SYNAPSE) sendTo(id, Topics.REMINDER_SNAPSHOT, view);
+});
+
 /** Forwards a manifest to every connected app. Heart publishes it; Synapse renders it. */
 export function relayManifestToApps(payload: CapabilityManifestPayload): void {
     for (const [id, role] of deviceRoles) {
@@ -187,6 +195,10 @@ brainManifestTimer.unref?.();
 
 export const httpServer = http.createServer((req, res) => {
     res.setHeader("Content-Type", "application/json");
+
+    if (req.method === "PUT" && req.url?.startsWith(CaptureUpload.PATH_PREFIX)) {
+        return void handleCaptureUpload(req, res).catch((error: unknown) => console.log(`[MEMORY] upload handler: ${String(error)}`));
+    }
 
     if (req.method === "POST" && req.url === "/dev/mcp-agent") {
         const token = process.env.MCP_DEV_HTTP_TOKEN;
@@ -358,7 +370,8 @@ export const httpServer = http.createServer((req, res) => {
 
             try {
                 const targetDeviceId = resolveHeartDeviceId(device_id as string | undefined);
-                const response = await runAgentLoop({
+                // "Where is X?" is answered from memory rows alone: zero rows, zero model calls (B3.4).
+                const response = await memoryReply(text.trim()) ?? await runAgentLoop({
                     text: text.trim(),
                     deviceId: targetDeviceId,
                     situation: describeSituation(robotSituations.get(targetDeviceId), {
@@ -795,6 +808,8 @@ if (hello.role === DeviceRole.GANGLION) {
                 }
                 sendTo(deviceId, Topics.CAP_MANIFEST, brainManifest(deviceRoles.values()));
                 relayDevicesToApps(deviceId);
+                const appId = deviceId;
+                void reminderView().then((view) => sendTo(appId, Topics.REMINDER_SNAPSHOT, view), () => undefined);
                 // Approvals nobody answered wait here, not silently cancelled (G2.5).
                 void deliverInbox(deviceId);
                 deliverAlerts(deviceId);
@@ -825,7 +840,9 @@ if (hello.role === DeviceRole.GANGLION) {
         // sched.fired is exempt: it is confirmed only once stored, and storing it twice is harmless.
         const confirm = queuesInOutbox(envelope.kind, envelope.topic);
         const isFiring = envelope.kind === Kind.EVT && envelope.topic === Topics.SCHED_FIRED;
-        if (confirm && !isFiring && !firstDelivery(envelope.msg_id)) {
+        // Memory events too: stored idempotently, then confirmed, so a failed store is retried by the robot.
+        const isMemory = envelope.kind === Kind.EVT && (envelope.topic === Topics.OBS_CAPTURE || envelope.topic === Topics.OBS_SIGHTING);
+        if (confirm && !isFiring && !isMemory && !firstDelivery(envelope.msg_id)) {
             sendTo(deviceId, Topics.SYS_RECEIPT, { msg_ids: [envelope.msg_id] }, Kind.ACK);
             return;
         }
@@ -887,6 +904,13 @@ if (hello.role === DeviceRole.GANGLION) {
                 relayDevicesToApps();
             })();
         }
+        if (envelope.kind === Kind.CMD && envelope.topic === Topics.SYS_DESKTOP_APPROVAL) {
+            const from = deviceId;
+            void handleDesktopApproval(from, deviceRoles.get(from), envelope.payload).then((response) => {
+                if (devices.get(from) === ws && deviceGenerations.get(from) === generation) ws.send(encode(createAck(envelope, response, outboundSeq)));
+                relayDevicesToApps(); // also after an unsaved off: the app shows what is in force
+            });
+        }
         if (deviceRoles.get(deviceId) === DeviceRole.SYNAPSE && envelope.kind === Kind.CMD && envelope.topic === Topics.SYS_AUDIT) {
             void (async () => {
                 let response: AckPayload;
@@ -925,6 +949,19 @@ if (hello.role === DeviceRole.GANGLION) {
                 }
             })();
         }
+        // Live view (SIM.H7): only an app may ask, and only a Heart is ever sent the grant (view.ts).
+        if (envelope.kind === Kind.CMD && envelope.topic === Topics.VIEW_REQUEST) {
+            const from = deviceId;
+            void requestView(from, deviceRoles.get(from), envelope.payload, latestManifests).then((response) => {
+                if (devices.get(from) === ws && deviceGenerations.get(from) === generation) ws.send(encode(createAck(envelope, response, outboundSeq)));
+            });
+        }
+        if (envelope.kind === Kind.CMD && isReminderCommand(envelope.topic)) {
+            const from = deviceId;
+            void handleReminderCommand(deviceRoles.get(from), envelope.topic, envelope.payload).then((response) => {
+                if (devices.get(from) === ws && deviceGenerations.get(from) === generation) ws.send(encode(createAck(envelope, response, outboundSeq)));
+            });
+        }
         if (deviceRoles.get(deviceId) === DeviceRole.HEART && envelope.kind === Kind.TELEM &&
             (envelope.topic === Topics.MAP_SNAPSHOT || envelope.topic === Topics.STATE_POSE || envelope.topic === Topics.STATE_BATTERY)) {
             relayRobotTelemetry(deviceId, envelope.topic, envelope.payload);
@@ -956,6 +993,15 @@ if (hello.role === DeviceRole.GANGLION) {
             void recordFired(from, envelope.payload, envelope.t_wall_ms).then((stored) => {
                 if (stored) sendTo(from, Topics.SYS_RECEIPT, { msg_ids: [msgId] }, Kind.ACK);
             });
+            return;
+        }
+        if (isMemory) {
+            if (deviceRoles.get(deviceId) !== DeviceRole.HEART) return;
+            const [msgId, from] = [envelope.msg_id, deviceId];
+            const stored = envelope.topic === Topics.OBS_CAPTURE
+                ? recordCapture(from, envelope.payload, envelope.t_wall_ms)
+                : recordSighting(from, msgId, envelope.payload, envelope.t_wall_ms);
+            void stored.then((ok) => { if (ok) sendTo(from, Topics.SYS_RECEIPT, { msg_ids: [msgId] }, Kind.ACK); });
             return;
         }
         // Only after it has been handled: a receipt is what lets the sender delete it.

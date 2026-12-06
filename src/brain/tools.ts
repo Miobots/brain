@@ -20,6 +20,7 @@ import { notifyApprovalWaiting } from "./push.ts";
 import type { MCPAgentResult } from "../agents/mcp-agent/types.ts";
 import { cancelReminderTool, listRemindersTool, setReminderTool } from "./reminders.ts";
 import { dockTool, startPatrolTool, stopPatrolTool, undockTool } from "./robot-runs.ts";
+import { queryMemoryTool } from "./memory.ts";
 
 /**
  * Returns the deterministic authenticated Heart target for hardware tool commands.
@@ -246,6 +247,7 @@ export const toolRegistry: Record<string, ToolDefinition> = {
   undock: undockTool,
   start_patrol: startPatrolTool,
   stop_patrol: stopPatrolTool,
+  query_memory: queryMemoryTool,
 };
 
 function getTargetDeviceId(value: unknown): string {

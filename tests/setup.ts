@@ -9,4 +9,5 @@ process.env.PAIRED_GANGLIONS_FILE ??= join(dir, "paired-ganglions.json");
 process.env.PUSH_TOKENS_FILE ??= join(dir, "push-tokens.json");
 process.env.APPROVAL_INBOX_FILE ??= join(dir, "approval-inbox.json");
 process.env.ALERTS_FILE ??= join(dir, "alerts.json");
+process.env.CAPTURES_DIR ??= join(dir, "captures");
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
