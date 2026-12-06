@@ -39,7 +39,7 @@ import { mcpConnectionManager } from "../agents/mcp-agent/manager.ts";
 import type { MCPAuthenticatedPeer } from "../agents/mcp-agent/types.ts";
 import { brainManifest } from "./capabilities.ts";
 import { cancelPairing, confirmPairing, isPairedToken, listPaired, requestPairing } from "./pairing.ts";
-import { clearInbox, deliverInbox } from "./approvals.ts";
+import { clearInbox, deliverInbox, handleDesktopApproval } from "./approvals.ts";
 import { auditView, killSwitchActive, setKillSwitch } from "./audit.ts";
 import { setPushToken } from "./push.ts";
 import { describeSituation, recordBattery, robotSituations } from "./context.ts";
@@ -883,6 +883,13 @@ if (hello.role === DeviceRole.GANGLION) {
                 ws.send(encode(createAck(envelope, response, outboundSeq)));
                 relayDevicesToApps();
             })();
+        }
+        if (envelope.kind === Kind.CMD && envelope.topic === Topics.SYS_DESKTOP_APPROVAL) {
+            const from = deviceId;
+            void handleDesktopApproval(from, deviceRoles.get(from), envelope.payload).then((response) => {
+                if (devices.get(from) === ws && deviceGenerations.get(from) === generation) ws.send(encode(createAck(envelope, response, outboundSeq)));
+                relayDevicesToApps(); // also after an unsaved off: the app shows what is in force
+            });
         }
         if (deviceRoles.get(deviceId) === DeviceRole.SYNAPSE && envelope.kind === Kind.CMD && envelope.topic === Topics.SYS_AUDIT) {
             void (async () => {
